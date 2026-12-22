@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local data and secrets
+.env
+*.db
+*.sqlite3
+
+# Frontend (Day 3)
+node_modules/
+frontend/dist/
+backend/static/

@@ -1,0 +1,14 @@
+# Render Blueprint: one free Docker web service. The database is Supabase (Render's free Postgres expires after 30 days).
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: docker
+    plan: free
+    region: singapore # closest Render region to India
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL # Supabase session pooler string; Render asks for it on first deploy
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
