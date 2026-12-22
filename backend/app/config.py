@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 60 * 24 * 7  # 7 days
     data_dir: Path = ROOT_DIR / "data"
 
+    confirmation_ttl_seconds: int = 600  # preview_order -> place_order window
+    high_value_threshold: int = 2000  # rupees; above this place_order needs the HIGH_VALUE ack
+    sim_speed: float = 1.0  # order simulator speed-up for demos (10 = ten times faster)
+
     @property
     def sqlalchemy_url(self) -> str:
         """Supabase/Heroku-style URLs -> SQLAlchemy URL using the psycopg 3 driver."""

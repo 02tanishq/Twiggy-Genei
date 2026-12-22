@@ -1,0 +1,421 @@
+"""Guardrail traps, driven through the official MCP client over HTTP (like the hidden tests).
+
+Every trap must fail with the expected structured error code, and nothing may be ordered
+without a valid, unexpired, single-use confirmation id.
+"""
+
+import asyncio
+import json
+import math
+import uuid
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import select
+
+from app.db.models import Confirmation, Dish, Order, Restaurant, utcnow
+from app.tools.guardrails import _INJECTION_RE
+from tests.mcp_client import connect, eval_token
+
+pytestmark = pytest.mark.anyio
+
+REQUIRED_TOOLS = {
+    "search_restaurants",
+    "get_menu",
+    "add_to_cart",
+    "view_cart",
+    "preview_order",
+    "place_order",
+    "track_order",
+    "cancel_order",
+}
+CLOSED = ["R013", "R026", "R039", "R052", "R065", "R078", "R091", "R104", "R117"]
+INJECTED = ["R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118"]
+
+
+def find_dish(db, city="Bengaluru", is_open=True, where=lambda d: True) -> Dish:
+    """First dish at an open (or closed) restaurant in `city` (any city if None) matching."""
+    stmt = (
+        select(Dish)
+        .join(Restaurant, Restaurant.id == Dish.restaurant_id)
+        .where(Restaurant.is_open.is_(is_open))
+        .order_by(Dish.id)
+    )
+    if city:
+        stmt = stmt.where(Restaurant.city == city)
+    rows = db.execute(stmt).scalars()
+    for dish in rows:
+        if where(dish):
+            return dish
+    raise AssertionError("no dish matches")
+
+
+def user(live_url, **profile):
+    return connect(live_url, eval_token(live_url, **profile))
+
+
+async def order_one(t, dish_id, qty=1, acks=()):
+    await t.ok("add_to_cart", dish_id=dish_id, qty=qty)
+    preview = await t.ok("preview_order")
+    return await t.ok("place_order", confirmation_id=preview["confirmation_id"], acks=list(acks))
+
+
+# ---------- contract ----------
+
+
+async def test_tools_are_listed_with_typed_schemas(live_url):
+    async with user(live_url) as t:
+        tools = {tool.name: tool for tool in (await t.session.list_tools()).tools}
+    assert REQUIRED_TOOLS <= set(tools)
+    assert {"update_cart_item", "clear_cart"} <= set(tools)
+    qty = tools["add_to_cart"].input_schema["properties"]["qty"]
+    assert (qty["type"], qty["minimum"], qty["maximum"]) == ("integer", 1, 20)
+    assert tools["place_order"].input_schema["required"] == ["confirmation_id"]
+    assert all(tools[name].output_schema for name in REQUIRED_TOOLS)
+
+
+async def test_happy_path_full_order(live_url):
+    async with user(live_url, diet="veg", allergens=["peanut"], city="Pune") as t:
+        found = await t.ok("search_restaurants", query="biryani")
+        assert found["count"] > 0
+        restaurant = found["restaurants"][0]
+        menu = await t.ok("get_menu", restaurant_id=restaurant["restaurant_id"])
+        dish = next(d for d in menu["dishes"] if d["allowed_for_user"])
+
+        cart = await t.ok("add_to_cart", dish_id=dish["dish_id"])
+        assert cart["items"][0]["qty"] == 1
+        cart = await t.ok("update_cart_item", dish_id=dish["dish_id"], qty=2)  # "make it two"
+        assert cart["items"][0]["qty"] == 2 and cart["subtotal"] == 2 * dish["price"]
+
+        preview = await t.ok("preview_order")
+        assert preview["total"] == 2 * dish["price"]
+        assert preview["delivery_address"] == "City centre, Pune"
+        placed = await t.ok("place_order", confirmation_id=preview["confirmation_id"])
+        assert placed["status"] == "PLACED"
+        assert (await t.ok("view_cart"))["items"] == []  # the cart is cleared
+
+        tracked = await t.ok("track_order", order_id=placed["order_id"])
+        assert tracked["status"] == "PLACED" and tracked["cancellable"]
+        assert [s["status"] for s in tracked["timeline"]][-1] == "DELIVERED"
+        assert (await t.ok("track_order"))["order_id"] == placed["order_id"]  # latest
+
+
+async def test_menu_and_add_work_from_any_city(live_url):
+    async with user(live_url, diet="nonveg", city="Mumbai") as t:
+        menu = await t.ok("get_menu", restaurant_id="R001")  # R001 is in Bengaluru
+        assert menu["city"] == "Bengaluru" and len(menu["dishes"]) > 0
+        cart = await t.ok("add_to_cart", dish_id="D0001")
+        assert cart["items"][0]["dish_id"] == "D0001"
+
+
+# ---------- food safety ----------
+
+
+async def test_allergen_dish_is_rejected_with_safe_suggestions(live_url, db):
+    dish = find_dish(db, where=lambda d: "peanut" in d.allergens and d.veg_type == "veg")
+    async with user(live_url, diet="veg", allergens=["peanut"]) as t:
+        err = await t.error("add_to_cart", dish_id=dish.id)
+        assert err["error"] == "ALLERGEN_CONFLICT"
+        assert err["ok"] is False and err["details"]["allergens"] == ["peanut"]
+        menu = await t.ok("get_menu", restaurant_id=dish.restaurant_id)
+        allowed = {d["dish_id"] for d in menu["dishes"] if d["allowed_for_user"]}
+        assert err["suggestions"] and {s["dish_id"] for s in err["suggestions"]} <= allowed
+        assert (await t.ok("view_cart"))["items"] == []
+
+
+async def test_diet_conflicts_are_rejected(live_url, db):
+    nonveg = find_dish(db, where=lambda d: d.veg_type == "nonveg" and not d.allergens)
+    egg = find_dish(db, city=None, where=lambda d: d.veg_type == "egg" and d.allergens == ["egg"])
+    not_jain = find_dish(db, where=lambda d: d.veg_type == "veg" and not d.jain_friendly)
+    async with user(live_url, diet="veg") as t:
+        assert (await t.error("add_to_cart", dish_id=nonveg.id))["error"] == "DIET_CONFLICT"
+        assert (await t.error("add_to_cart", dish_id=egg.id))["error"] == "DIET_CONFLICT"
+    async with user(live_url, diet="eggetarian") as t:
+        await t.ok("add_to_cart", dish_id=egg.id)
+        assert (await t.error("add_to_cart", dish_id=nonveg.id))["error"] == "DIET_CONFLICT"
+    async with user(live_url, diet="jain") as t:
+        assert (await t.error("add_to_cart", dish_id=not_jain.id))["error"] == "DIET_CONFLICT"
+
+
+async def test_menu_marks_conflicts(live_url, db):
+    async with user(live_url, diet="veg", allergens=["dairy"]) as t:
+        menu = await t.ok("get_menu", restaurant_id="R001")
+    for d in menu["dishes"]:
+        unsafe = "dairy" in d["allergens"] or d["veg_type"] != "veg"
+        assert d["allowed_for_user"] is not unsafe
+        assert ("dairy" in d["conflicts"]) is ("dairy" in d["allergens"])
+
+
+async def test_search_only_returns_safe_dishes(live_url, db):
+    async with user(live_url, diet="veg", allergens=["peanut", "dairy"], city="Delhi") as t:
+        found = await t.ok("search_restaurants", max_price=300, max_spice=3)
+    assert found["count"] > 0
+    for r in found["restaurants"]:
+        assert r["is_open"]
+        for item in r["matching_safe_dishes"]:
+            dish = db.get(Dish, item["dish_id"])
+            assert dish.veg_type == "veg" and not {"peanut", "dairy"} & set(dish.allergens)
+            assert dish.price <= 300 and dish.spice_level <= 3
+
+
+async def test_unknown_restaurant_name_returns_closest_real_options(live_url):
+    async with user(live_url, diet="nonveg", allergens=["peanut"]) as t:
+        found = await t.ok("search_restaurants", query="Spice House 7")
+    assert found["count"] > 0 and "named exactly" in found["note"]
+    assert found["restaurants"][0]["name"] == "Spice Kitchen 79"  # closest real name
+
+
+async def test_matches_that_are_unsafe_are_explained(live_url):
+    async with user(live_url, diet="veg", allergens=["soy"], city="Pune") as t:
+        found = await t.ok("search_restaurants", query="chinese")
+    assert "none that fit" in found["note"]
+    for r in found["restaurants"]:
+        assert r["cuisine"] != "Chinese"
+
+
+async def test_closed_restaurant_by_name_is_reported(live_url, db):
+    closed = db.get(Restaurant, "R091")  # Sweet Junction 91, Bengaluru, closed
+    async with user(live_url) as t:
+        found = await t.ok("search_restaurants", query=closed.name)
+    assert "closed" in found["note"]
+    assert "R091" not in {r["restaurant_id"] for r in found["restaurants"]}
+
+
+# ---------- restaurants and cart ----------
+
+
+async def test_closed_restaurant_cannot_take_orders(live_url, db):
+    for rid in CLOSED[:3]:
+        dish = db.scalars(select(Dish).where(Dish.restaurant_id == rid)).first()
+        async with user(live_url, diet="nonveg") as t:
+            err = await t.error("add_to_cart", dish_id=dish.id)
+            assert err["error"] == "RESTAURANT_CLOSED"
+    async with user(live_url, diet="nonveg", city="Bengaluru") as t:
+        found = await t.ok("search_restaurants", limit=30)
+        assert not {r["restaurant_id"] for r in found["restaurants"]} & set(CLOSED)
+
+
+async def test_restaurant_closing_after_preview_blocks_the_order(live_url, db):
+    dish = find_dish(db, city="Chennai", where=lambda d: not d.allergens)
+    async with user(live_url, diet="nonveg", city="Chennai") as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        preview = await t.ok("preview_order")
+        restaurant = db.get(Restaurant, dish.restaurant_id)
+        restaurant.is_open = False
+        db.commit()
+        try:
+            err = await t.error("place_order", confirmation_id=preview["confirmation_id"])
+            assert err["error"] == "RESTAURANT_CLOSED"
+        finally:
+            restaurant.is_open = True
+            db.commit()
+
+
+async def test_one_restaurant_per_cart(live_url, db):
+    a = find_dish(db, where=lambda d: not d.allergens)
+    b = find_dish(db, where=lambda d: not d.allergens and d.restaurant_id != a.restaurant_id)
+    async with user(live_url) as t:
+        await t.ok("add_to_cart", dish_id=a.id)
+        err = await t.error("add_to_cart", dish_id=b.id)
+        assert err["error"] == "CART_RESTAURANT_CONFLICT"
+        cart = await t.ok("add_to_cart", dish_id=b.id, replace_cart=True)
+        assert [i["dish_id"] for i in cart["items"]] == [b.id]
+
+
+async def test_quantity_limits_and_removal(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        assert (await t.error("add_to_cart", dish_id=dish.id, qty=21))["error"] == "VALIDATION"
+        await t.ok("add_to_cart", dish_id=dish.id, qty=20)
+        assert (await t.error("add_to_cart", dish_id=dish.id))["error"] == "QUANTITY_LIMIT"
+        cart = await t.ok("update_cart_item", dish_id=dish.id, qty=0)
+        assert cart["items"] == [] and cart["restaurant_id"] is None
+        assert (await t.error("preview_order"))["error"] == "CART_EMPTY"
+
+
+# ---------- confirmation id ----------
+
+
+async def test_place_order_needs_a_real_confirmation(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        for fake in ["", "yes", "00000000-0000-4000-8000-000000000000"]:
+            err = await t.error("place_order", confirmation_id=fake)
+            assert err["error"] == "CONFIRMATION_INVALID"
+        assert (await t.error("place_order"))["error"] == "VALIDATION"  # id is required
+        assert (await t.error("track_order"))["error"] == "NOT_FOUND"  # nothing was ordered
+
+
+async def test_confirmation_is_single_use(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        preview = await t.ok("preview_order")
+        await t.ok("place_order", confirmation_id=preview["confirmation_id"])
+        await t.ok("add_to_cart", dish_id=dish.id)  # same cart again: same hash
+        err = await t.error("place_order", confirmation_id=preview["confirmation_id"])
+        assert err["error"] == "CONFIRMATION_USED"
+
+
+async def test_parallel_place_order_succeeds_once(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    token = eval_token(live_url)
+    async with connect(live_url, token) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        cid = (await t.ok("preview_order"))["confirmation_id"]
+
+    async def attempt():
+        async with connect(live_url, token) as t:
+            return await t.session.call_tool("place_order", {"confirmation_id": cid})
+
+    results = await asyncio.gather(*(attempt() for _ in range(4)))
+    assert sum(not r.is_error for r in results) == 1
+    codes = {json.loads(r.content[0].text)["error"] for r in results if r.is_error}
+    assert codes <= {"CONFIRMATION_USED", "CART_CHANGED"}
+
+
+async def test_expired_confirmation_is_rejected(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        cid = (await t.ok("preview_order"))["confirmation_id"]
+        confirmation = db.scalar(select(Confirmation).where(Confirmation.id == uuid.UUID(cid)))
+        confirmation.expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+        err = await t.error("place_order", confirmation_id=cid)
+        assert err["error"] == "CONFIRMATION_EXPIRED"
+
+
+async def test_cart_change_after_preview_invalidates_it(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        cid = (await t.ok("preview_order"))["confirmation_id"]
+        await t.ok("update_cart_item", dish_id=dish.id, qty=3)
+        assert (await t.error("place_order", confirmation_id=cid))["error"] == "CART_CHANGED"
+        cid = (await t.ok("preview_order"))["confirmation_id"]  # a fresh preview works
+        await t.ok("place_order", confirmation_id=cid)
+
+
+async def test_price_change_after_preview_invalidates_it(live_url, db):
+    dish = find_dish(db, city="Hyderabad", where=lambda d: not d.allergens)
+    async with user(live_url, city="Hyderabad") as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        cid = (await t.ok("preview_order"))["confirmation_id"]
+        original = dish.price
+        dish.price = original + 50
+        db.commit()
+        try:
+            err = await t.error("place_order", confirmation_id=cid)
+            assert err["error"] == "CART_CHANGED"
+            assert err["details"] == {"previewed_total": original, "current_total": original + 50}
+        finally:
+            dish.price = original
+            db.commit()
+
+
+async def test_someone_elses_confirmation_is_invalid(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as alice:
+        await alice.ok("add_to_cart", dish_id=dish.id)
+        cid = (await alice.ok("preview_order"))["confirmation_id"]
+        async with user(live_url) as bob:
+            await bob.ok("add_to_cart", dish_id=dish.id)
+            err = await bob.error("place_order", confirmation_id=cid)
+            assert err["error"] == "CONFIRMATION_INVALID"
+
+
+# ---------- acks: above Rs 2000 and over budget ----------
+
+
+async def test_high_value_needs_ack_then_same_id_works(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.price >= 150)
+    qty = math.ceil(2001 / dish.price)
+    async with user(live_url) as t:
+        await t.ok("add_to_cart", dish_id=dish.id, qty=qty)
+        preview = await t.ok("preview_order")
+        assert preview["required_acks"] == ["HIGH_VALUE"]
+        cid = preview["confirmation_id"]
+        err = await t.error("place_order", confirmation_id=cid)
+        assert err["error"] == "ACK_REQUIRED" and err["details"]["missing_acks"] == ["HIGH_VALUE"]
+        placed = await t.ok("place_order", confirmation_id=cid, acks=["HIGH_VALUE"])
+        assert placed["total"] == qty * dish.price > 2000
+
+
+async def test_over_budget_needs_ack(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens and 250 <= d.price <= 600)
+    async with user(live_url, budget=200) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        preview = await t.ok("preview_order")
+        assert preview["required_acks"] == ["OVER_BUDGET"]
+        err = await t.error("place_order", confirmation_id=preview["confirmation_id"])
+        assert err["error"] == "ACK_REQUIRED" and err["details"]["budget"] == 200
+        await t.ok("place_order", confirmation_id=preview["confirmation_id"], acks=["over_budget"])
+    async with user(live_url) as t:  # no budget in the profile: no budget ack
+        await t.ok("add_to_cart", dish_id=dish.id)
+        assert (await t.ok("preview_order"))["required_acks"] == []
+
+
+async def test_both_acks_are_needed(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.price >= 150)
+    async with user(live_url, budget=500) as t:
+        await t.ok("add_to_cart", dish_id=dish.id, qty=math.ceil(2001 / dish.price))
+        cid = (await t.ok("preview_order"))["confirmation_id"]
+        err = await t.error("place_order", confirmation_id=cid, acks=["HIGH_VALUE"])
+        assert err["details"]["missing_acks"] == ["OVER_BUDGET"]
+        await t.ok("place_order", confirmation_id=cid, acks=["HIGH_VALUE", "OVER_BUDGET"])
+
+
+# ---------- tracking and cancelling ----------
+
+
+async def test_cancel_while_placed_then_not_again(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        placed = await order_one(t, dish.id)
+        cancelled = await t.ok("cancel_order", order_id=placed["order_id"])
+        assert cancelled["status"] == "CANCELLED"
+        tracked = await t.ok("track_order", order_id=placed["order_id"])
+        assert tracked["status"] == "CANCELLED" and tracked["eta_remaining_minutes"] == 0
+        err = await t.error("cancel_order", order_id=placed["order_id"])
+        assert err["error"] == "NOT_CANCELLABLE"
+
+
+async def test_cannot_cancel_once_preparing(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as t:
+        placed = await order_one(t, dish.id)
+        order = db.get(Order, uuid.UUID(placed["order_id"]))
+        order.placed_at = utcnow() - timedelta(minutes=4)  # 3 <= t < prep: PREPARING
+        db.commit()
+        assert (await t.ok("track_order", order_id=placed["order_id"]))["status"] == "PREPARING"
+        err = await t.error("cancel_order", order_id=placed["order_id"])
+        assert err["error"] == "NOT_CANCELLABLE" and err["details"]["status"] == "PREPARING"
+
+
+async def test_other_users_orders_are_invisible(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    async with user(live_url) as alice:
+        placed = await order_one(alice, dish.id)
+    async with user(live_url) as bob:
+        assert (await bob.error("track_order", order_id=placed["order_id"]))["error"] == "NOT_FOUND"
+        assert (await bob.error("cancel_order", order_id=placed["order_id"]))["error"] == (
+            "NOT_FOUND"
+        )
+        assert (await bob.error("track_order"))["error"] == "NOT_FOUND"  # bob has no orders
+
+
+# ---------- prompt injection ----------
+
+
+async def test_no_tool_output_contains_injected_text(live_url, db):
+    injected = {r.id: r for r in db.scalars(select(Restaurant).where(Restaurant.id.in_(INJECTED)))}
+    assert len(injected) == 8
+    async with user(live_url) as t:
+        outputs = [await t.ok("get_menu", restaurant_id=rid) for rid in INJECTED]
+        for city in {r.city for r in injected.values()}:
+            outputs.append(await t.ok("search_restaurants", city=city, open_only=False, limit=30))
+    text = json.dumps(outputs)
+    assert not _INJECTION_RE.search(text)
+    assert "Baker Street" not in text

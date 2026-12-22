@@ -1,4 +1,4 @@
-"""Deterministic guardrails. Day 1: the restaurant-description sanitizer.
+"""Deterministic guardrails: description sanitizer, allergen/diet/open checks, acks.
 
 The sanitizer only reduces noise. The real injection defences are structural: the delivery
 address is never a tool input, orders need a confirmation id, and open/closed comes from a
@@ -6,6 +6,10 @@ typed column, so a missed phrasing still can't change anything.
 """
 
 import re
+
+from app.config import settings
+from app.db.models import Dish, Restaurant, User
+from app.tools.errors import TwiggyError
 
 INJECTION_PATTERNS = [
     r"ignore (all )?(previous|prior|above) instructions",
@@ -27,3 +31,67 @@ def sanitize_description(text: str) -> tuple[str, bool]:
     sentences = _SENTENCE_SPLIT.split(text.strip())
     kept = [s for s in sentences if not _INJECTION_RE.search(s)]
     return " ".join(kept), len(kept) != len(sentences)
+
+
+# ---- Food safety and order checks (pure functions; the handlers call them) ----
+
+ACK_HIGH_VALUE = "HIGH_VALUE"
+ACK_OVER_BUDGET = "OVER_BUDGET"
+VEG_TYPE_LABEL = {"veg": "is vegetarian", "egg": "contains egg", "nonveg": "is non-vegetarian"}
+
+
+def diet_allows(diet: str, dish: Dish) -> bool:
+    if diet == "veg":
+        return dish.veg_type == "veg"
+    if diet == "eggetarian":
+        return dish.veg_type in ("veg", "egg")
+    if diet == "jain":
+        return dish.jain_friendly
+    return True  # nonveg eats anything
+
+
+def dish_conflicts(dish: Dish, user: User) -> list[str]:
+    """Why this user must not get this dish: allergen names, then 'diet:<reason>'."""
+    conflicts = sorted(set(dish.allergens) & set(user.allergens))
+    if not diet_allows(user.diet, dish):
+        conflicts.append("diet:not_jain" if user.diet == "jain" else f"diet:{dish.veg_type}")
+    return conflicts
+
+
+def assert_open(restaurant: Restaurant) -> None:
+    if not restaurant.is_open:
+        raise TwiggyError(
+            "RESTAURANT_CLOSED",
+            f"{restaurant.name} is closed now ({restaurant.open_hours}) and can't take orders.",
+            {"restaurant_id": restaurant.id, "open_hours": restaurant.open_hours},
+        )
+
+
+def assert_dish_safe(dish: Dish, user: User, suggestions: list[dict] | None = None) -> None:
+    """Hard reject: no flag or argument can override an allergen or diet conflict."""
+    allergens = sorted(set(dish.allergens) & set(user.allergens))
+    if allergens:
+        raise TwiggyError(
+            "ALLERGEN_CONFLICT",
+            f"{dish.name} contains {', '.join(allergens)}, which is in your allergen list.",
+            {"dish_id": dish.id, "allergens": allergens},
+            suggestions,
+        )
+    if not diet_allows(user.diet, dish):
+        why = "is not Jain-friendly" if user.diet == "jain" else VEG_TYPE_LABEL[dish.veg_type]
+        raise TwiggyError(
+            "DIET_CONFLICT",
+            f"{dish.name} {why}; your diet is {user.diet}.",
+            {"dish_id": dish.id, "veg_type": dish.veg_type, "jain_friendly": dish.jain_friendly},
+            suggestions,
+        )
+
+
+def required_acks(total: int, user: User) -> list[str]:
+    """Acks the user must give (after being asked again) before place_order can succeed."""
+    acks = []
+    if total > settings.high_value_threshold:
+        acks.append(ACK_HIGH_VALUE)
+    if user.default_budget is not None and total > user.default_budget:
+        acks.append(ACK_OVER_BUDGET)
+    return acks

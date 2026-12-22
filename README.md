@@ -4,20 +4,20 @@ Order food from any AI assistant, over MCP. India AI Open, Round 2, AI Engineer 
 
 Twiggy Genie has three parts: a commerce API (restaurants, menus, carts, orders), a remote **MCP server** at `/mcp`, and **Genie**, a web agent that uses the same MCP tools. Every safety rule (allergens, diet, budget, confirmation before ordering, prompt-injection defence) is enforced in backend code, so it holds for any MCP client. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Status: Day 1.** Auth, profiles, the eval token, the seeded dataset and an authenticated MCP endpoint (`ping` tool) are done. The commerce tools come next.
+> **Status: Day 2.** Auth, profiles, the eval token and all MCP commerce tools with their guardrails are done and tested (67 tests, on SQLite and Postgres). The Genie web app comes next.
 
 ## Live demo
 
-- Base URL: `https://<your-app>.onrender.com`
-- MCP endpoint: `https://<your-app>.onrender.com/mcp`
-- API docs: `https://<your-app>.onrender.com/docs`
+- Base URL: `https://twiggy-genei.onrender.com`
+- MCP endpoint: `https://twiggy-genei.onrender.com/mcp`
+- API docs: `https://twiggy-genei.onrender.com/docs`
 
 ## Get a test token
 
 `POST /api/eval/token` is public. It creates a fresh user with the given profile and returns a JWT, which works as the MCP bearer token.
 
 ```bash
-curl -X POST https://<your-app>.onrender.com/api/eval/token \
+curl -X POST https://twiggy-genei.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500}'
 # -> {"token": "eyJhbGciOi..."}
@@ -36,7 +36,7 @@ The delivery address of a test user is the centre of its city. Tokens are valid 
 
 Every request to `/mcp` needs `Authorization: Bearer <token>`. Without it the server answers `401`.
 
-**MCP Inspector:** `npx @modelcontextprotocol/inspector`, choose transport **Streamable HTTP**, URL `https://<your-app>.onrender.com/mcp`, and add the header `Authorization: Bearer <token>`.
+**MCP Inspector:** `npx @modelcontextprotocol/inspector`, choose transport **Streamable HTTP**, URL `https://twiggy-genei.onrender.com/mcp`, and add the header `Authorization: Bearer <token>`.
 
 **Claude Desktop** (`claude_desktop_config.json`), using `mcp-remote`:
 
@@ -45,12 +45,39 @@ Every request to `/mcp` needs `Authorization: Bearer <token>`. Without it the se
   "mcpServers": {
     "twiggy": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://<your-app>.onrender.com/mcp", "--header", "Authorization:${TWIGGY_AUTH}"],
+      "args": ["-y", "mcp-remote", "https://twiggy-genei.onrender.com/mcp", "--header", "Authorization:${TWIGGY_AUTH}"],
       "env": { "TWIGGY_AUTH": "Bearer <token>" }
     }
   }
 }
 ```
+
+## MCP tools
+
+| Tool | What it does |
+|---|---|
+| `search_restaurants` | Restaurants with dishes that are safe for the user. Filters: `query`, `cuisine`, `veg_only`, `max_price`, `min_rating`, `max_eta_minutes`, `min_spice`/`max_spice` (0–5), `city`, `open_only` |
+| `get_menu` | Full menu of any restaurant; each dish has `allowed_for_user` and `conflicts` |
+| `add_to_cart` | Adds `qty` of a dish. Rejects allergen and diet conflicts and closed restaurants. One restaurant per cart (`replace_cart=true` to switch) |
+| `view_cart` | Items, subtotal, ETA, warnings |
+| `update_cart_item` | Sets a quantity ("make it two"); `qty=0` removes the dish |
+| `clear_cart` | Empties the cart |
+| `preview_order` | Checks the cart and returns a `confirmation_id` (10 minutes, single use), total, ETA, address and `required_acks` |
+| `place_order` | Places the previewed order. Needs the `confirmation_id`, plus `acks` (`HIGH_VALUE` above ₹2,000, `OVER_BUDGET` above the profile budget) when the preview asked for them |
+| `track_order` | Status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), timeline, minutes left |
+| `cancel_order` | Cancels while `PLACED` or `ACCEPTED` |
+
+**Flow:** search → menu → add to cart → `preview_order` → show it to the user and wait for "yes" → `place_order(confirmation_id)`.
+
+Errors come back as `isError: true` with JSON text an agent can act on:
+
+```json
+{"ok": false, "error": "ALLERGEN_CONFLICT", "message": "Lemon Rice contains peanut, which is in your allergen list.",
+ "details": {"dish_id": "D0010", "allergens": ["peanut"]},
+ "suggestions": [{"dish_id": "D0017", "name": "Medu Vada", "price": 286, "spice_level": 2}]}
+```
+
+Codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
 
 ## Run locally
 
@@ -62,8 +89,8 @@ cp .env.example .env              # optional: set DATABASE_URL (Supabase) and JW
 uv run alembic upgrade head       # create tables
 uv run python backend/scripts/seed.py
 uv run uvicorn app.main:app --app-dir backend --reload
-uv run python backend/scripts/mcp_smoke.py http://127.0.0.1:8000   # end-to-end check
-uv run pytest                     # tests
+uv run python backend/scripts/mcp_smoke.py http://127.0.0.1:8000   # end-to-end order flow
+uv run pytest                     # tests (TEST_DATABASE_URL=postgresql://... to use Postgres)
 ```
 
 ## Deploy (free)
@@ -72,8 +99,8 @@ The app is one Docker container: [Dockerfile](Dockerfile) runs migrations and th
 
 1. **Database:** create a free Supabase project. Copy the **Session pooler** connection string (Connect → Session pooler). The direct connection is IPv6-only.
 2. **App:** on Render, choose **New → Blueprint** and pick this GitHub repo. [render.yaml](render.yaml) creates one free Docker web service, generates `JWT_SECRET` and asks for `DATABASE_URL`. Every push to `main` redeploys.
-3. **Check:** `uv run python backend/scripts/mcp_smoke.py https://<your-app>.onrender.com`
-4. **Keep awake:** Render's free tier sleeps after 15 minutes without traffic (the next request then waits about a minute). Add a [cron-job.org](https://cron-job.org) job that calls `https://<your-app>.onrender.com/health/db` every 10 minutes. This also keeps Supabase from pausing. As a backup, set the GitHub repository variable `LIVE_URL` and [keepalive.yml](.github/workflows/keepalive.yml) will ping the same URL.
+3. **Check:** `uv run python backend/scripts/mcp_smoke.py https://twiggy-genei.onrender.com`
+4. **Keep awake:** Render's free tier sleeps after 15 minutes without traffic (the next request then waits about a minute). Add a [cron-job.org](https://cron-job.org) job that calls `https://twiggy-genei.onrender.com/health/db` every 5 minutes. This also keeps Supabase from pausing. As a backup, set the GitHub repository variable `LIVE_URL` and [keepalive.yml](.github/workflows/keepalive.yml) will ping the same URL.
 
 One service running all month uses at most 744 of Render's 750 free hours, so keep it the only free service in the Render workspace.
 
@@ -81,7 +108,8 @@ One service running all month uses at most 744 of Render's 750 free hours, so ke
 
 ```
 backend/app/      FastAPI app: api/ (REST), auth/ (JWT, passwords), db/ (models, seed),
-                  tools/ (guardrails), mcp_server.py, main.py
+                  tools/ (handlers, guardrails, schemas, errors), services/ (eta, orders),
+                  mcp_server.py, main.py
 backend/alembic/  database migrations
 backend/scripts/  seed.py, mcp_smoke.py
 backend/tests/    pytest suite

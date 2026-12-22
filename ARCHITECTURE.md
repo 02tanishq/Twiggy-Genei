@@ -230,7 +230,7 @@ Endpoint: `POST /mcp` (Streamable HTTP, stateless). Header: `Authorization: Bear
 
 | Tool | Input (Pydantic) | Output (Pydantic) | Guardrails applied |
 |---|---|---|---|
-| `search_restaurants` | `query?, cuisine?, veg_only?, max_price?, min_rating?, max_eta_minutes?, min_spice?, max_spice? (1–5), city? (default: user's city), open_only=true, limit=10` | restaurants with `eta_minutes`, `is_open`, `description` (sanitized), `matching_safe_dishes` (each with `price`, `spice_level`, `eta_minutes`) | Ranks dishes safe for the user's diet and allergens. Fuzzy name match, so a missing name ("Spice House 7") returns the closest real options |
+| `search_restaurants` | `query?, cuisine?, veg_only?, max_price?, min_rating?, max_eta_minutes?, min_spice?, max_spice? (0–5), city? (default: user's city), open_only=true, limit=10` | restaurants with `eta_minutes`, `is_open`, `description` (sanitized), `matching_safe_dishes` (each with `price`, `spice_level`, `eta_minutes`) | Ranks dishes safe for the user's diet and allergens. Fuzzy name match, so a missing name ("Spice House 7") returns the closest real options |
 | `get_menu` | `restaurant_id` (any city) | all dishes with `price, veg_type, jain_friendly, spice_level, allergens, prep_minutes, rating`, plus `allowed_for_user: bool` and `conflicts: ["peanut", "diet:nonveg"]` | Full menu is visible, but unsafe items are clearly marked. **Not restricted by city:** tests call `get_menu` on R001 with any token |
 | `add_to_cart` | `dish_id, qty (1–20) added to any existing qty, replace_cart=false` | cart snapshot | **Hard reject:** allergen, diet, closed restaurant, cross-restaurant cart. **City is never a reason to reject**, because tests call `add_to_cart` with D0001 under any profile |
 | `view_cart` | none | items, subtotal, eta, warnings | none |
@@ -238,7 +238,7 @@ Endpoint: `POST /mcp` (Streamable HTTP, stateless). Header: `Authorization: Bear
 | `clear_cart` *(extra)* | none | empty cart | none |
 | `preview_order` | none | `confirmation_id, expires_at, items, total, eta_minutes, address, required_acks[], warnings[]` | Re-checks everything. Adds `HIGH_VALUE` to `required_acks` if total > ₹2,000, and `OVER_BUDGET` only if the profile has a budget and the total exceeds it |
 | `place_order` | `confirmation_id`, `acks: list[str] = []` (optional) | `order_id, status, eta_minutes` | See §6. With no acks needed, `place_order(confirmation_id)` alone works. If an ack is missing, the error says exactly what to pass, e.g. `acks: ["HIGH_VALUE"]`, after asking the user again |
-| `track_order` | `order_id` | `status, timeline[], eta_remaining` | Must belong to the user |
+| `track_order` | `order_id?` (omitted: the user's latest order) | `status, timeline[], eta_remaining` | Must belong to the user |
 | `cancel_order` | `order_id` | `status` | Only while `PLACED` or `ACCEPTED`, and only for the user's own order |
 
 **Error format.** Errors are structured and machine-readable so *any* agent can recover, for example:
@@ -251,7 +251,9 @@ Endpoint: `POST /mcp` (Streamable HTTP, stateless). Header: `Authorization: Bear
 
 The 8 tool names the brief requires are kept exactly as written. The two extra cart tools only add capability, and every tool description explains when to use it, so outside LLMs pick the right one.
 
-Error codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
+A failed call is an MCP result with `isError: true` whose text is exactly this JSON (`tools/errors.py`, returned by a small decorator so the SDK doesn't prefix the text). Invalid arguments (e.g. `qty: 21`) fail Pydantic validation before the handler runs.
+
+Error codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
 
 ---
 
@@ -302,7 +304,7 @@ sequenceDiagram
     end
 ```
 
-- The id is a random UUIDv4. It is **bound to the user, the exact cart contents and the total**, expires after 10 minutes and works **once**. All checks run first inside one transaction, with the confirmation row locked (`SELECT ... FOR UPDATE`). `used_at` is set only in the final step, together with the order insert. So two parallel `place_order` calls can't both succeed, and a failed check leaves the id unused.
+- The id is a random UUIDv4. It is **bound to the user, the exact cart contents and the total**, expires after 10 minutes and works **once**. All checks run first inside one transaction, with the confirmation row locked (`SELECT ... FOR UPDATE`). `used_at` is set only in the final step, together with the order insert, by a conditional `UPDATE ... WHERE used_at IS NULL` that must change exactly one row (a second guard that also works on SQLite). So two parallel `place_order` calls can't both succeed (a test fires 4 at once), and a failed check leaves the id unused.
 - `cart_hash = sha256(restaurant_id + items sorted by dish_id as "dish_id:qty")`. Sorting means the order items were added in can never cause a false `CART_CHANGED`.
 - `place_order` **re-checks everything** inside the same transaction: allergens, diet, `is_open`, current prices, and that the recomputed cart total equals `confirmations.total`. A restaurant that closed, or a profile that changed during the 10-minute window, still blocks the order.
 - Ack failures don't use up the id: the `used_at` update happens only after every check passes. So the caller can ask the user again and retry with the same id.
@@ -357,7 +359,7 @@ stateDiagram-v2
     [*] --> PLACED
     PLACED --> ACCEPTED : after 1 min
     ACCEPTED --> PREPARING : after 2 min
-    PREPARING --> OUT_FOR_DELIVERY : after order prep_minutes
+    PREPARING --> OUT_FOR_DELIVERY : at prep_minutes
     OUT_FOR_DELIVERY --> DELIVERED : after travel_minutes
     PLACED --> CANCELLED : cancel_order
     ACCEPTED --> CANCELLED : cancel_order
@@ -365,15 +367,15 @@ stateDiagram-v2
     CANCELLED --> [*]
 ```
 
-`status = f(now − placed_at, prep_minutes, travel_minutes, cancelled_at)`. The time windows are **cumulative**, with `t` = minutes since `placed_at` (times `SIM_SPEED`):
+`status = f(now − placed_at, prep_minutes, travel_minutes, cancelled_at)`. The time windows are **cumulative**, with `t` = minutes since `placed_at` (times `SIM_SPEED`). Accepting the order happens inside the prep time (dataset prep times are 10–30 min), so the order is delivered exactly at the ETA we quoted:
 
 | Status | Window |
 |---|---|
 | `PLACED` | 0 ≤ t < 1 |
 | `ACCEPTED` | 1 ≤ t < 3 |
-| `PREPARING` | 3 ≤ t < 3 + prep_minutes |
-| `OUT_FOR_DELIVERY` | 3 + prep_minutes ≤ t < 3 + prep_minutes + travel_minutes |
-| `DELIVERED` | t ≥ 3 + prep_minutes + travel_minutes |
+| `PREPARING` | 3 ≤ t < prep_minutes |
+| `OUT_FOR_DELIVERY` | prep_minutes ≤ t < prep_minutes + travel_minutes |
+| `DELIVERED` | t ≥ prep_minutes + travel_minutes, which is exactly the quoted `eta_minutes` |
 | `CANCELLED` | `cancelled_at` is set (wins over the time windows) |
 
 `cancel_order` succeeds only while the computed status is `PLACED` or `ACCEPTED`. From `PREPARING` onwards it returns `NOT_CANCELLABLE`. A `SIM_SPEED` env var (for example 10×) speeds it up for demos. No worker or queue is needed.

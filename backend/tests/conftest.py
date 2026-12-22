@@ -1,15 +1,21 @@
 import os
+import socket
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 
 import pytest
 
-# Point the app at a throwaway SQLite file *before* anything imports app.config.
+# Point the app at a throwaway database *before* anything imports app.config.
+# Default: a temp SQLite file. Set TEST_DATABASE_URL to run the suite on Postgres (CI does);
+# that database is wiped.
 _DB_FILE = Path(tempfile.mkdtemp()) / "test.db"
-os.environ["DATABASE_URL"] = f"sqlite:///{_DB_FILE}"
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{_DB_FILE}"
 os.environ["JWT_SECRET"] = "test-secret-at-least-32-bytes-long-000000"
 
+import uvicorn  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.db.models import Base  # noqa: E402
@@ -20,6 +26,7 @@ from app.main import create_app  # noqa: E402
 
 @pytest.fixture(scope="session", autouse=True)
 def seeded_db():
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
         seed(db)
@@ -60,3 +67,27 @@ def signup(client):
 
 def auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture(scope="session")
+def live_url():
+    """The real app on a real port, so tests can use the official MCP client over HTTP."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    config = uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        assert time.monotonic() < deadline, "test server did not start"
+        time.sleep(0.02)
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
