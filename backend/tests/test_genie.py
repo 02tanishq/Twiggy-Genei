@@ -200,8 +200,11 @@ def test_high_value_needs_a_second_yes(db):
         (ack,) = kinds(chat.say("yes"), "confirm")  # still not ordered: ask again
         assert ack["kind"] == "ack" and ack["ack"] == "HIGH_VALUE" and "2,000" in ack["question"]
         assert orders_of(db, chat) == 0
-        (order,) = kinds(chat.say("yes"), "order")
+        events = chat.say("yes")
+        (order,) = kinds(events, "order")
         assert order["total"] > 2000
+        reply = "".join(t["text"] for t in kinds(events, "token"))
+        assert reply.startswith("Order placed") and "confirm once more" not in reply
 
 
 def test_over_budget_and_high_value_each_need_a_yes(db):

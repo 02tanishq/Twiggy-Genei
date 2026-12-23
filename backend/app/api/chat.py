@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from app.agent.graph import GenieContext, _text
+from app.agent.graph import ACK_QUESTION, GenieContext, _text
 from app.auth.deps import CurrentUser, DbSession
 from app.auth.jwt import bearer_token, decode_token
 from app.tools import handlers
@@ -81,6 +81,8 @@ async def chat(
                 yield ServerSentEvent(event=chunk["type"], data=chunk["data"])
                 continue
             message, _ = chunk
+            if message.name == ACK_QUESTION:  # already shown as a confirm card
+                continue
             if isinstance(message, AIMessage) and (text := _text(message)):
                 yield ServerSentEvent(event="token", data={"text": text})
         for item in (await genie.aget_state(config)).interrupts:

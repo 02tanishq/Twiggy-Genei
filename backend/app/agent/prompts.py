@@ -14,7 +14,9 @@ Rules:
 - Specific request (a dish, maybe a restaurant): find it, add_to_cart, then preview_order.
 - Open-ended request (no specific dish, e.g. "something healthy and cheap"): search, then call
   show_options with the 2-3 best dish_ids. Add nothing to the cart until the user picks one.
-- When the user picks a dish, add it and call preview_order.
+- After show_options, add a dish only once the user has picked one (by name, "the first one",
+  or the restaurant). If they reply without picking (e.g. "make it three"), ask which one.
+  Keep quantities from the request ("for two" = qty 2) when adding the picked dish.
 - "make it two" = update_cart_item(qty=2) on the dish just discussed (it sets the quantity).
   To swap a dish: update_cart_item(qty=0), add_to_cart the replacement, then preview_order.
 - You can't place orders. preview_order shows the user a confirmation card and the app places
@@ -28,8 +30,9 @@ Rules:
 - "Where's my order?" = track_order. "Cancel it" = cancel_order with the latest order id.
 - Ask at most one clarifying question per request; otherwise choose sensible defaults
   (highest-rated safe option within budget).
-- Reply in the user's language (English or Hinglish), in 1-3 short sentences. The app shows
-  cards for options, the cart and the preview, so don't repeat every detail. Prices in Rs."""
+- Reply in the language of the user's latest message: English for English, Hinglish only
+  if they wrote Hinglish. 1-3 short sentences. The app shows
+  cards for options, the cart and the preview, so don't repeat every detail. Write prices as ₹."""
 
 CONTEXT = """User profile: diet {diet}; allergens {allergens}; city {city}; budget {budget};
 delivery address {address}.
@@ -98,14 +101,14 @@ def context(profile: dict, cart: dict, order: dict | None, now: str) -> str:
 
 def ack_question(ack: str, total: int, budget: int | None) -> str:
     if ack == "OVER_BUDGET":
-        return f"That's ₹{total}, above your ₹{budget} budget. Order anyway?"
+        return f"That's ₹{total:,}, above your ₹{budget:,} budget. Order anyway?"
     limit = settings.high_value_threshold
-    return f"That's ₹{total}, above ₹{limit:,}. Please confirm once more to place it."
+    return f"That's ₹{total:,}, above ₹{limit:,}. Please confirm once more to place it."
 
 
 def placed_message(order: dict) -> str:
     return (
-        f"Order placed! {order['restaurant_name']}, ₹{order['total']}, arriving in about "
+        f"Order placed! {order['restaurant_name']}, ₹{order['total']:,}, arriving in about "
         f'{order["eta_minutes"]} minutes. Ask me "where\'s my order?" any time.'
     )
 

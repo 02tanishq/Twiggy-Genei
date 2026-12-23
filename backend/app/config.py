@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     # Genie's LLM (the MCP server needs none). Gemini first, Groq as the fallback.
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"  # newer Flash models 503 often on the free tier
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-120b"
     llm_timeout_seconds: float = 30

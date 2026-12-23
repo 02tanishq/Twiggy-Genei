@@ -38,6 +38,7 @@ MAX_LLM_CALLS = 8  # per user message: stops runaway tool loops
 HISTORY = 30  # messages sent to the LLM
 CART_TOOLS = {"add_to_cart", "update_cart_item", "clear_cart", "view_cart"}
 IST = ZoneInfo("Asia/Kolkata")
+ACK_QUESTION = "ack_question"  # name of ack questions kept in history (not re-streamed)
 
 
 @dataclass
@@ -292,7 +293,7 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
         if kind != "yes":
             break
         question = prompts.ack_question(ack, preview["total"], state.get("budget"))
-        said.append(AIMessage(question))
+        said.append(AIMessage(question, name=ACK_QUESTION))  # history only; the card showed it
         kind, text = _reply(interrupt({"kind": "ack", "ack": ack, "question": question}))
         said.append(HumanMessage(text))
         acks.append(ack)

@@ -68,7 +68,7 @@ flowchart LR
 | DB | Supabase Postgres, SQLAlchemy 2.x (sync, psycopg 3), Alembic. Lists use JSONB on Postgres and JSON on SQLite, so tests run without a database server |
 | Auth | PyJWT (HS256), pwdlib/argon2 |
 | Agent | LangGraph (+ `interrupt()`, Postgres checkpointer). Tools through the official `mcp` client (`langchain-mcp-adapters` doesn't support mcp 2.x) |
-| LLM | Gemini Flash (`gemini-3.8-flash`) first, Groq (`openai/gpt-oss-120b`) as the fallback, each with retries. Model ids are settings. Used **only by Genie**: the MCP server needs no LLM |
+| LLM | Gemini Flash-Lite (`gemini-3.5-flash-lite`; the newer `gemini-3.8-flash` often returns 503 on the free tier) first, Groq (`openai/gpt-oss-120b`) as the fallback, each with retries. Model ids are settings. Used **only by Genie**: the MCP server needs no LLM |
 | Frontend | React 19, Vite, Tailwind v4, shadcn/ui (Base UI), SSE read with `fetch` |
 | Tests | pytest, httpx, `mcp` client (`streamablehttp_client`) |
 | Evals and tracing | Custom eval runner (code-based checks), LangSmith |
