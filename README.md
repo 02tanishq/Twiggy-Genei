@@ -77,7 +77,7 @@ Errors come back as `isError: true` with JSON text an agent can act on:
  "suggestions": [{"dish_id": "D0017", "name": "Medu Vada", "price": 286, "spice_level": 2}]}
 ```
 
-Codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
+Codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `AVOID_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
 
 ## Genie, the web app
 
@@ -85,7 +85,8 @@ Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGr
 
 - **Asks or acts by rule** ([intent.py](backend/app/agent/intent.py)): a specific dish goes straight to the cart and a preview; an open-ended request ("something healthy and cheap") shows up to 3 safe option cards and adds nothing until you pick; a message with nothing to act on ("something nice") gets one clarifying question.
 - **Never orders on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order, and above ₹2,000 or over your budget it asks once more. "yes but make it two" is treated as an edit, not a yes.
-- **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order card tracks status.
+- **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order panel tracks status on a timeline.
+- **Nothing gets lost:** past chats are listed on the left (reopen any of them) and every order you placed is listed under the cart.
 - **LLM:** Gemini Flash, falling back to Groq. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY` (both free). Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM.
 
 ## Run locally

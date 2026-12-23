@@ -4,9 +4,11 @@ POST /api/chat streams events: token, tool_call, tool_result, cart, options, con
 error, done. A reply while a confirmation is pending resumes the graph (interrupt/resume).
 """
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -14,10 +16,14 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.agent.graph import ACK_QUESTION, GenieContext, _text
 from app.auth.deps import CurrentUser, DbSession
 from app.auth.jwt import bearer_token, decode_token
+from app.db.models import ChatThread, as_utc, utcnow
+from app.db.session import SessionLocal
 from app.tools import handlers
 from app.tools.schemas import CartView, OrderTracking
 
@@ -47,9 +53,30 @@ class ChatRequest(BaseModel):
     )
 
 
+class ThreadSummary(BaseModel):
+    thread_id: str
+    title: str
+    updated_at: datetime
+
+
 def _config(user_id: uuid.UUID, thread_id: str) -> dict:
     # Namespaced by user: one user can never load another user's thread.
     return {"configurable": {"thread_id": f"{user_id}:{thread_id}"}}
+
+
+def _touch_thread(user_id: uuid.UUID, thread_id: str, message: str) -> None:
+    """Adds the thread to the user's chat list on its first message, then bumps its time."""
+    with SessionLocal() as db:
+        row = db.get(ChatThread, (user_id, thread_id))
+        if row is None:
+            title = message[:120] or "New chat"
+            db.add(ChatThread(user_id=user_id, thread_id=thread_id, title=title))
+        else:
+            row.updated_at = utcnow()
+        try:
+            db.commit()
+        except IntegrityError:  # two first messages at once: the other request added it
+            db.rollback()
 
 
 @router.post("/chat", response_class=EventSourceResponse)
@@ -73,6 +100,7 @@ async def chat(
     else:
         yield ServerSentEvent(event="error", data={"message": "Type a message first."})
         return
+    await asyncio.to_thread(_touch_thread, user_id, body.thread_id, body.message.strip())
     try:
         async for mode, chunk in genie.astream(
             graph_input, config, context=ctx, stream_mode=["messages", "custom"]
@@ -111,9 +139,29 @@ async def chat_history(
     return {"messages": messages, "pending": pending[0] if pending else None}
 
 
+@router.get("/chat/threads", response_model=list[ThreadSummary])
+def chat_threads(user: CurrentUser, db: DbSession) -> list[ThreadSummary]:
+    """The user's conversations, newest first (the chat list in the web app)."""
+    rows = db.scalars(
+        select(ChatThread)
+        .where(ChatThread.user_id == user.id)
+        .order_by(ChatThread.updated_at.desc())
+        .limit(50)
+    )
+    return [
+        ThreadSummary(thread_id=r.thread_id, title=r.title, updated_at=as_utc(r.updated_at))
+        for r in rows
+    ]
+
+
 @router.get("/cart", response_model=CartView)
 def get_cart(user: CurrentUser, db: DbSession) -> CartView:
     return handlers.view_cart(db, user)
+
+
+@router.get("/orders", response_model=list[OrderTracking])
+def list_orders(user: CurrentUser, db: DbSession) -> list[OrderTracking]:
+    return handlers.list_orders(db, user)
 
 
 @router.get("/orders/latest", response_model=OrderTracking)

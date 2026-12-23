@@ -9,13 +9,14 @@ import json
 import math
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlalchemy import select
 
 from app.db.models import Confirmation, Dish, Order, Restaurant, utcnow
-from app.tools.guardrails import _INJECTION_RE
+from app.tools.guardrails import _INJECTION_RE, avoided
 from tests.mcp_client import connect, eval_token
 
 pytestmark = pytest.mark.anyio
@@ -145,6 +146,40 @@ async def test_menu_marks_conflicts(live_url, db):
         unsafe = "dairy" in d["allergens"] or d["veg_type"] != "veg"
         assert d["allowed_for_user"] is not unsafe
         assert ("dairy" in d["conflicts"]) is ("dairy" in d["allergens"])
+
+
+async def test_foods_to_avoid_are_blocked_by_dish_name(live_url, db):
+    fish = find_dish(db, city=None, where=lambda d: "fish" in d.name.lower())
+    city = db.get(Restaurant, fish.restaurant_id).city
+    token = eval_token(live_url, city=city)  # nonveg, no allergens: only `avoid` can block it
+    r = httpx.patch(
+        f"{live_url}/api/me", json={"avoid": ["fish"]}, headers={"Authorization": f"Bearer {token}"}
+    )
+    assert r.status_code == 200
+    async with connect(live_url, token) as t:
+        err = await t.error("add_to_cart", dish_id=fish.id)
+        assert err["error"] == "AVOID_CONFLICT" and err["details"]["avoid"] == ["fish"]
+        menu = await t.ok("get_menu", restaurant_id=fish.restaurant_id)
+        flagged = next(d for d in menu["dishes"] if d["dish_id"] == fish.id)
+        assert not flagged["allowed_for_user"] and "avoid:fish" in flagged["conflicts"]
+        found = await t.ok("search_restaurants", query="fish")
+        names = [d["name"] for r in found["restaurants"] for d in r["matching_safe_dishes"]]
+        assert not [n for n in names if "fish" in n.lower()]
+
+
+@pytest.mark.parametrize(
+    ("avoid", "dish_name", "blocked"),
+    [
+        ("mushrooms", "Mushroom Biryani", True),  # plural in the profile, singular on the menu
+        ("tomato", "Tomatoes Rasam", True),
+        ("egg", "Eggplant Curry", False),  # whole words only
+        ("green chilli", "Green Chilli Paneer", True),
+        ("fish", "Paneer Tikka", False),
+    ],
+)
+def test_avoid_matches_whole_words(avoid, dish_name, blocked):
+    dish, user = SimpleNamespace(name=dish_name), SimpleNamespace(avoid=[avoid])
+    assert bool(avoided(dish, user)) is blocked
 
 
 async def test_search_only_returns_safe_dishes(live_url, db):

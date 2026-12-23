@@ -38,6 +38,10 @@ MAX_LLM_CALLS = 8  # per user message: stops runaway tool loops
 HISTORY = 30  # messages sent to the LLM
 CART_TOOLS = {"add_to_cart", "update_cart_item", "clear_cart", "view_cart"}
 IST = ZoneInfo("Asia/Kolkata")
+PICK_FIRST = (
+    "The user sees these as cards. Add nothing to the cart until their reply names one (a dish, "
+    "a restaurant or 'the first one'). If it doesn't (e.g. 'make it three'), ask which one."
+)
 ACK_QUESTION = "ack_question"  # name of ack questions kept in history (not re-streamed)
 
 
@@ -87,7 +91,7 @@ def _snapshot(user_id: str) -> dict:
             order = None
         profile = {
             k: getattr(user, k)
-            for k in ("diet", "allergens", "city", "default_budget", "address_text")
+            for k in ("diet", "allergens", "avoid", "city", "default_budget", "address_text")
         }
         return {"profile": profile, "cart": cart, "order": order, "vocab": intent.vocabulary(db)}
 
@@ -226,7 +230,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
             write({"type": "tool_call", "data": {"id": call["id"], "name": name, "args": args}})
             if name == "show_options":
                 shown = await asyncio.to_thread(_options, ctx.user_id, args.get("dish_ids") or [])
-                result = ToolResult(bool(shown), {"options": shown})
+                result = ToolResult(bool(shown), {"options": shown, "next_step": PICK_FIRST})
                 if not shown:
                     result.data = {
                         "error": "NO_VALID_OPTIONS",

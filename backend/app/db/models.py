@@ -35,6 +35,8 @@ class User(Base):
     lng: Mapped[float] = mapped_column(Float)
     diet: Mapped[str] = mapped_column(String(20))  # veg | eggetarian | jain | nonveg
     allergens: Mapped[list[str]] = mapped_column(JsonType, default=list)
+    # Best effort, matched against dish names (the dataset only tags the 7 allergens).
+    avoid: Mapped[list[str]] = mapped_column(JsonType, default=list, server_default="[]")
     default_budget: Mapped[int | None] = mapped_column(Integer)  # null = no limit
     is_eval_user: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -121,3 +123,15 @@ class Order(Base):
     eta_minutes: Mapped[int] = mapped_column(Integer)  # prep_minutes + travel_minutes
     placed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ChatThread(Base):
+    """One row per Genie conversation, for the chat list. The messages themselves live in the
+    LangGraph checkpointer under the thread id "<user_id>:<thread_id>"."""
+
+    __tablename__ = "chat_threads"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    title: Mapped[str] = mapped_column(String(120))  # the first message
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

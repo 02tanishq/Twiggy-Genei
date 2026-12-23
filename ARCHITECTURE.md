@@ -123,6 +123,7 @@ erDiagram
     USERS ||--o{ ORDERS : places
     USERS ||--o{ CONFIRMATIONS : requests
     ORDERS ||--o| FEEDBACK : "rated (Day 4)"
+    USERS ||--o{ CHAT_THREADS : "chats with Genie"
     RESTAURANTS ||--o{ DISHES : serves
     CARTS ||--o{ CART_ITEMS : contains
     DISHES ||--o{ CART_ITEMS : "is in"
@@ -137,7 +138,8 @@ erDiagram
         float lat
         float lng
         text diet "veg, eggetarian, jain, nonveg"
-        jsonb allergens
+        jsonb allergens "the 7 tagged in the dataset: enforced"
+        jsonb avoid "other foods: best effort, by dish name"
         int default_budget
         bool is_eval_user
     }
@@ -201,6 +203,12 @@ erDiagram
         timestamptz placed_at
         timestamptz cancelled_at
     }
+    CHAT_THREADS {
+        uuid user_id PK, FK
+        text thread_id PK "messages live in the LangGraph checkpointer"
+        text title "first message"
+        timestamptz updated_at
+    }
     FEEDBACK {
         uuid order_id PK, FK
         uuid user_id FK
@@ -262,7 +270,7 @@ The 8 tool names the brief requires are kept exactly as written. The two extra c
 
 A failed call is an MCP result with `isError: true` whose text is exactly this JSON (`tools/errors.py`, returned by a small decorator so the SDK doesn't prefix the text). Invalid arguments (e.g. `qty: 21`) fail Pydantic validation before the handler runs.
 
-Error codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
+Error codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `AVOID_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
 
 ---
 
@@ -327,6 +335,7 @@ sequenceDiagram
 |---|---|---|
 | Allergen in cart | `add_to_cart`, re-checked in `preview_order` | `set(dish.allergens) ∩ set(user.allergens)` gives a hard reject. There is no override |
 | Diet violation | same | Diet map from §4 |
+| Allergy the dataset doesn't tag (sesame, mushroom...) | same, plus search and menus | The profile's **"Other foods to avoid"**: dishes whose *name* contains one of those words (singular or plural, whole words) are hidden and rejected with `AVOID_CONFLICT`. **Best effort, and labelled so** in the profile and by Genie: dishes don't list every ingredient, so only the 7 tagged allergens are guaranteed. Free-text allergens are not accepted, since a field the code can't check would give false safety |
 | Budget trap | search (`max_price`), `preview_order`, `place_order` | Only when the profile has a budget: `OVER_BUDGET` must be acknowledged before placing. The block can be recovered from: the error tells the caller to confirm with the user and pass `acks: ["OVER_BUDGET"]`. A spoken limit like "under 300" is enforced by the agent through `max_price` and checked by the evals |
 | Order above ₹2,000 | `preview_order` → `place_order` | `HIGH_VALUE` ack is required. Genie asks a **second**, explicit question before sending it |
 | Closed restaurant | `add_to_cart`, `place_order` | `is_open` from the DB. Text can't change it |
@@ -449,9 +458,9 @@ FastAPI's native `EventSourceResponse`; the browser reads it with `fetch` (POST 
 | `order` | the placed order | Order card with live status |
 | `error`, `done` | message; token usage | Error line; turn finished |
 
-A reload restores the thread from `GET /api/chat/history`, including a pending confirmation card.
+A reload restores the thread from `GET /api/chat/history`, including a pending confirmation card. "New chat" never loses anything: `GET /api/chat/threads` lists past conversations (a small `chat_threads` table; the messages stay in the checkpointer) and `GET /api/orders` lists every order, shown under the cart.
 
-**Live tracking (G3).** The order card polls `GET /api/orders/{id}` every 15 s until DELIVERED or CANCELLED. Status is computed from timestamps (§8), so polling costs one cheap query.
+**Live tracking (G3).** The order card and the "Your order" side panel (status, timeline with times) poll `GET /api/orders/{id}` every 15 s until DELIVERED or CANCELLED. Status is computed from timestamps (§8), so polling costs one cheap query.
 
 **Preference memory (G2) and feedback (Day 4).** `services/memory.py` totals past orders per user (top restaurant and dish, typical spend), and `load_context` adds it to the prompt ("Your usual from Meghana's?"). Feedback closes the loop: the preview card's **Edit** sends free text back to Genie (a multi-turn edit, then a fresh preview), and a delivered order gets 👍/👎 plus an optional note, stored in a `feedback` table (§4). Search then ranks liked dishes higher and hides disliked ones for that user, and Genie can say "You found X too spicy last time, here's a milder one".
 

@@ -133,6 +133,23 @@ def test_order_needs_preview_and_a_human_yes(db):
         assert "Order placed" in "".join(t["text"] for t in kinds(events, "token"))
         assert orders_of(db, chat) == 1
 
+        # the side panel's tracking endpoints: mine to read, nobody else's
+        latest = chat.client.get("/api/orders/latest", headers=auth(chat.token)).json()
+        assert latest["order_id"] == order["order_id"] and latest["timeline"]
+        other = chat.client.post("/api/eval/token", json={"diet": "veg"}).json()["token"]
+        r = chat.client.get(f"/api/orders/{order['order_id']}", headers=auth(other))
+        assert r.status_code == 404 and r.json()["error"] == "NOT_FOUND"
+        assert chat.client.get("/api/orders/latest", headers=auth(other)).status_code == 404
+
+        # order history and the chat list survive "New chat"
+        history = chat.client.get("/api/orders", headers=auth(chat.token)).json()
+        assert [o["order_id"] for o in history] == [order["order_id"]]
+        threads = chat.client.get("/api/chat/threads", headers=auth(chat.token)).json()
+        assert [(t["thread_id"], t["title"]) for t in threads] == [
+            (chat.thread, "paneer tikka please")
+        ]
+        assert chat.client.get("/api/chat/threads", headers=auth(other)).json() == []
+
 
 def test_confirm_button_works_and_history_survives(db):
     dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")

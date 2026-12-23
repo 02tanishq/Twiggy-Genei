@@ -21,6 +21,7 @@ export function ProfilePage({
     address_text: me.address_text,
     diet: me.diet,
     allergens: me.allergens,
+    avoid: me.avoid.join(', '),
     default_budget: me.default_budget?.toString() ?? '',
   })
   const [status, setStatus] = useState('')

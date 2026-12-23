@@ -4,7 +4,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
-from app.domain import normalize_allergens, normalize_city, normalize_diet
+from app.domain import normalize_allergens, normalize_avoid, normalize_city, normalize_diet
 
 
 class _ProfileValidators(BaseModel):
@@ -24,6 +24,11 @@ class _ProfileValidators(BaseModel):
     @classmethod
     def _allergens(cls, v: list[str] | None) -> list[str] | None:
         return None if v is None else normalize_allergens(v)
+
+    @field_validator("avoid", check_fields=False)
+    @classmethod
+    def _avoid(cls, v: list[str] | None) -> list[str] | None:
+        return None if v is None else normalize_avoid(v)
 
 
 class EvalTokenRequest(_ProfileValidators):
@@ -45,6 +50,9 @@ class SignupRequest(_ProfileValidators):
     address_text: str | None = Field(default=None, max_length=300)
     diet: str
     allergens: list[str] = Field(default_factory=list)
+    avoid: list[str] = Field(
+        default_factory=list, description="Best effort: dishes whose name contains these words"
+    )
     default_budget: int | None = Field(default=None, ge=0)
 
 
@@ -63,6 +71,7 @@ class ProfileUpdate(_ProfileValidators):
     lng: float | None = Field(default=None, ge=-180, le=180)
     diet: str | None = None
     allergens: list[str] | None = None
+    avoid: list[str] | None = None
     default_budget: int | None = Field(default=None, ge=0)
 
 
@@ -78,6 +87,7 @@ class Profile(BaseModel):
     lng: float
     diet: str
     allergens: list[str]
+    avoid: list[str]
     default_budget: int | None
     is_eval_user: bool
 

@@ -1,5 +1,7 @@
 """Fixed vocabularies shared by the API, the MCP tools and the guardrails."""
 
+import re
+
 # Approximate city centres. Eval users only give a city, so this is their delivery address.
 CITY_CENTRES: dict[str, tuple[float, float]] = {
     "Bengaluru": (12.9716, 77.5946),
@@ -27,6 +29,25 @@ _DIET_ALIASES = {
 
 ALLERGENS = ("dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut")
 _ALLERGEN_ALIASES = {"peanuts": "peanut", "eggs": "egg", "milk": "dairy", "tree_nuts": "tree_nut"}
+
+
+MAX_AVOID = 10
+
+
+def normalize_avoid(values: list[str]) -> list[str]:
+    """'Other foods to avoid': lowercase words, 3-30 letters each, at most 10 (deduplicated)."""
+    out: list[str] = []
+    for value in values:
+        term = " ".join(re.findall(r"[a-z]+", value.lower()))
+        if not term:
+            continue
+        if not 3 <= len(term) <= 30:
+            raise ValueError(f"{value!r}: each food to avoid needs 3 to 30 letters")
+        if term not in out:
+            out.append(term)
+    if len(out) > MAX_AVOID:
+        raise ValueError(f"at most {MAX_AVOID} foods to avoid")
+    return sorted(out)
 
 
 def normalize_city(value: str) -> str:

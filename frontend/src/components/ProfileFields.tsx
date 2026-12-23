@@ -9,6 +9,7 @@ export type ProfileValues = {
   address_text: string
   diet: string
   allergens: string[]
+  avoid: string // comma-separated, e.g. 'mushroom, fish'
   default_budget: string // '' = no budget
 }
 
@@ -18,6 +19,7 @@ export const emptyProfile: ProfileValues = {
   address_text: '',
   diet: 'veg',
   allergens: [],
+  avoid: '',
   default_budget: '',
 }
 
@@ -29,6 +31,7 @@ export function toApi(v: ProfileValues) {
     address_text: v.address_text || undefined,
     diet: v.diet,
     allergens: v.allergens,
+    avoid: v.avoid.split(',').map((s) => s.trim()).filter(Boolean),
     default_budget: v.default_budget ? Number(v.default_budget) : null,
   }
 }
@@ -95,7 +98,7 @@ export function ProfileFields({
         />
       </div>
       <div className="grid gap-2">
-        <Label>Allergens (never shown to you, never ordered)</Label>
+        <Label>Allergens (checked on every dish, guaranteed)</Label>
         <div className="flex flex-wrap gap-x-4 gap-y-2">
           {ALLERGENS.map((a) => (
             <label key={a} className="flex items-center gap-2 text-sm">
@@ -107,6 +110,20 @@ export function ProfileFields({
             </label>
           ))}
         </div>
+      </div>
+      <div className="grid gap-1.5">
+        <Label htmlFor="avoid">Other foods to avoid (best effort)</Label>
+        <Input
+          id="avoid"
+          placeholder="e.g. mushroom, fish, sesame"
+          value={value.avoid}
+          onChange={(e) => set({ avoid: e.target.value })}
+        />
+        <p className="text-xs text-muted-foreground">
+          Dishes with these words in their name are hidden and can't be ordered. Menus don't list
+          every ingredient, so this can't be guaranteed: for a serious allergy, check with the
+          restaurant.
+        </p>
       </div>
       <div className="grid gap-1.5">
         <Label htmlFor="budget">Budget per order (₹, optional)</Label>

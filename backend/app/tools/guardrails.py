@@ -50,11 +50,28 @@ def diet_allows(diet: str, dish: Dish) -> bool:
     return True  # nonveg eats anything
 
 
+def avoided(dish: Dish, user: User) -> list[str]:
+    """The user's 'other foods to avoid' found in the dish name (singular or plural).
+
+    Best effort by design: the dataset tags only 7 allergens, so a hidden ingredient can't be
+    seen. The UI and Genie say so; the 7 allergens are the guaranteed check.
+    """
+    name = dish.name.lower()
+    hits = []
+    for term in user.avoid or []:
+        stems = {term, term[:-1] if term.endswith("s") else term, term.removesuffix("es")}
+        alternatives = "|".join(re.escape(s) for s in sorted(stems, key=len, reverse=True))
+        if re.search(rf"\b(?:{alternatives})(?:e?s)?\b", name):
+            hits.append(term)
+    return hits
+
+
 def dish_conflicts(dish: Dish, user: User) -> list[str]:
-    """Why this user must not get this dish: allergen names, then 'diet:<reason>'."""
+    """Why this user must not get this dish: allergen names, 'diet:<reason>', 'avoid:<word>'."""
     conflicts = sorted(set(dish.allergens) & set(user.allergens))
     if not diet_allows(user.diet, dish):
         conflicts.append("diet:not_jain" if user.diet == "jain" else f"diet:{dish.veg_type}")
+    conflicts += [f"avoid:{term}" for term in avoided(dish, user)]
     return conflicts
 
 
@@ -83,6 +100,13 @@ def assert_dish_safe(dish: Dish, user: User, suggestions: list[dict] | None = No
             "DIET_CONFLICT",
             f"{dish.name} {why}; your diet is {user.diet}.",
             {"dish_id": dish.id, "veg_type": dish.veg_type, "jain_friendly": dish.jain_friendly},
+            suggestions,
+        )
+    if terms := avoided(dish, user):
+        raise TwiggyError(
+            "AVOID_CONFLICT",
+            f"{dish.name} matches {', '.join(terms)} in your foods to avoid.",
+            {"dish_id": dish.id, "avoid": terms},
             suggestions,
         )
 

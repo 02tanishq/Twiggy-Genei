@@ -262,7 +262,7 @@ def search_restaurants(
         if blocked:
             notes.append(
                 f"{blocked} restaurant(s) have dishes matching {query!r}, but none that fit the "
-                "user's diet, allergens and filters; they are left out."
+                "user's diet, allergens, foods to avoid and filters; they are left out."
             )
         if not ranked:
             ranked = rank([])  # nothing matched the words: show the best safe options
@@ -695,6 +695,18 @@ def _latest_order(db: Session, user: User) -> Order:
 
 def track_order(db: Session, user: User, order_id: str | None = None) -> OrderTracking:
     order = _order(db, user, order_id) if order_id else _latest_order(db, user)
+    return _tracking(db, order)
+
+
+def list_orders(db: Session, user: User, limit: int = 20) -> list[OrderTracking]:
+    """The user's orders, newest first (for the web app's order history)."""
+    orders = db.scalars(
+        select(Order).where(Order.user_id == user.id).order_by(Order.placed_at.desc()).limit(limit)
+    )
+    return [_tracking(db, order) for order in orders]
+
+
+def _tracking(db: Session, order: Order) -> OrderTracking:
     restaurant = db.get(Restaurant, order.restaurant_id)
     now = utcnow()
     status = order_status(order, now)

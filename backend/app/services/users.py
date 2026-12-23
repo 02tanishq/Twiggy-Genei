@@ -12,6 +12,7 @@ def create_user(
     diet: str,
     allergens: list[str],
     default_budget: int | None,
+    avoid: list[str] | None = None,
     password_hash: str | None = None,
     name: str | None = None,
     address_text: str | None = None,
@@ -29,6 +30,7 @@ def create_user(
         lng=lng,
         diet=diet,
         allergens=allergens,
+        avoid=avoid or [],
         default_budget=default_budget,
         is_eval_user=is_eval_user,
     )

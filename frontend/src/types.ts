@@ -6,6 +6,7 @@ export type Profile = {
   address_text: string
   diet: string
   allergens: string[]
+  avoid: string[]
   default_budget: number | null
 }
 
@@ -90,3 +91,18 @@ export type Entry =
 export const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', 'Pune']
 export const DIETS = ['veg', 'eggetarian', 'jain', 'nonveg']
 export const ALLERGENS = ['dairy', 'egg', 'gluten', 'peanut', 'shellfish', 'soy', 'tree_nut']
+
+export type Tracking = {
+  order_id: string
+  status: string
+  restaurant_name: string
+  items: LineItem[]
+  total: number
+  eta_minutes: number
+  eta_remaining_minutes: number
+  placed_at: string
+  cancellable: boolean
+  timeline: { status: string; at: string; reached: boolean }[]
+}
+
+export type ThreadSummary = { thread_id: string; title: string; updated_at: string }

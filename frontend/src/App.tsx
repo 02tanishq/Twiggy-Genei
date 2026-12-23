@@ -51,6 +51,7 @@ export default function App() {
           <Button
             variant="ghost"
             size="sm"
+            className="lg:hidden"
             onClick={() => {
               setView('chat')
               setThreadKey((k) => k + 1)

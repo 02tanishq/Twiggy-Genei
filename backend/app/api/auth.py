@@ -50,6 +50,7 @@ def signup(body: SignupRequest, db: DbSession) -> AuthResponse:
         address_text=body.address_text,
         diet=body.diet,
         allergens=body.allergens,
+        avoid=body.avoid,
         default_budget=body.default_budget,
     )
     return AuthResponse(token=create_token(user.id), user=Profile.model_validate(user))
@@ -71,7 +72,7 @@ def get_me(user: CurrentUser) -> User:
 @router.patch("/me", response_model=Profile)
 def update_me(body: ProfileUpdate, user: CurrentUser, db: DbSession) -> User:
     changes = body.model_dump(exclude_unset=True)
-    for field in ("city", "diet", "allergens", "address_text"):
+    for field in ("city", "diet", "allergens", "avoid", "address_text"):
         if field in changes and changes[field] is None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{field} cannot be null")
     # Moving city without explicit coordinates moves the delivery point to the new city centre.

@@ -116,6 +116,15 @@ def test_patch_me(client, signup):
     assert client.patch("/api/me", headers=auth(token), json={"diet": None}).status_code == 422
 
 
+def test_foods_to_avoid_are_normalised_and_limited(client, signup):
+    token, me = signup(avoid=[" Mushrooms", "fish", "FISH", ""])
+    assert me["avoid"] == ["fish", "mushrooms"]
+    r = client.patch("/api/me", headers=auth(token), json={"avoid": ["green chilli!"]})
+    assert r.json()["avoid"] == ["green chilli"]
+    for bad in (["ab"], [f"food{chr(97 + i)}" for i in range(11)], None):
+        assert client.patch("/api/me", headers=auth(token), json={"avoid": bad}).status_code == 422
+
+
 # ---- isolation --------------------------------------------------------------
 
 

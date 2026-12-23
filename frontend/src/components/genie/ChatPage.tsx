@@ -1,12 +1,13 @@
-import { SendHorizontal, Sparkles } from 'lucide-react'
+import { MessageSquarePlus, SendHorizontal, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { api, streamChat } from '@/api'
 import { CartPanel } from '@/components/genie/CartPanel'
+import { OrderHistory, OrderPanel } from '@/components/genie/OrderPanel'
 import { ConfirmCard, OptionCards, OrderCard, ToolTrace, rupees } from '@/components/genie/cards'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import type { Cart, DishOption, Entry, Pending, Profile } from '@/types'
+import type { Cart, DishOption, Entry, Pending, Profile, ThreadSummary, Tracking } from '@/types'
 
 type Assistant = Extract<Entry, { role: 'assistant' }>
 
@@ -25,21 +26,46 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [entries, setEntries] = useState<Entry[]>([])
   const [cart, setCart] = useState<Cart | null>(null)
   const [pending, setPending] = useState<Pending | null>(null)
+  const [orderId, setOrderId] = useState<string | null>(null)
+  const [orderRefresh, setOrderRefresh] = useState(0)
+  const [orders, setOrders] = useState<Tracking[]>([])
+  const [threads, setThreads] = useState<ThreadSummary[]>([])
   const [busy, setBusy] = useState(false)
   const [input, setInput] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
-  // "New chat" in the header bumps threadKey (a remount, e.g. back from Profile, keeps the chat).
+  const loadThreads = () =>
+    api<ThreadSummary[]>('/api/chat/threads').then(setThreads).catch(() => {})
+
+  function startNewChat() {
+    if (busy) return
+    setThread(newThread())
+    setEntries([])
+    setPending(null)
+  }
+
+  function openThread(id: string) {
+    if (!busy && id !== thread) setThread(id)
+  }
+
+  // "New chat" in the header (small screens) bumps threadKey; a remount keeps the chat.
   const appliedKey = useRef(threadKey)
   useEffect(() => {
     if (threadKey !== appliedKey.current) {
       appliedKey.current = threadKey
-      setThread(newThread())
-      setEntries([])
-      setPending(null)
+      startNewChat()
     }
   }, [threadKey])
+
+  useEffect(() => {
+    loadThreads()
+  }, [])
+
+  // Order history: on load and whenever an order is placed, tracked or cancelled.
+  useEffect(() => {
+    api<Tracking[]>('/api/orders').then(setOrders).catch(() => {})
+  }, [orderRefresh])
 
   useEffect(() => {
     localStorage.setItem(storageKey, thread)
@@ -58,6 +84,9 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       })
       .catch(() => {})
     api<Cart>('/api/cart').then(setCart).catch(() => {})
+    api<{ order_id: string }>('/api/orders/latest')
+      .then((o) => setOrderId(o.order_id))
+      .catch(() => {}) // 404: no orders yet
   }, [thread, storageKey])
 
   useEffect(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), [entries])
@@ -84,23 +113,33 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       await streamChat({ message: text, thread_id: thread, action }, (event, data) => {
         if (event === 'token') updateLast((a) => ({ ...a, text: a.text + data.text }))
         else if (event === 'tool_call') updateLast((a) => ({ ...a, tools: [...a.tools, data] }))
-        else if (event === 'tool_result')
+        else if (event === 'tool_result') {
           updateLast((a) => ({
             ...a,
             tools: a.tools.map((t) => (t.id === data.id ? { ...t, ...data } : t)),
           }))
+          if (data.ok && ['track_order', 'cancel_order'].includes(data.name)) {
+            setOrderId(data.result.order_id)
+            setOrderRefresh((n) => n + 1)
+          }
+        }
         else if (event === 'cart') setCart(data)
         else if (event === 'options') updateLast((a) => ({ ...a, options: data }))
         else if (event === 'confirm') {
           updateLast((a) => ({ ...a, pending: data }))
           setPending(data)
-        } else if (event === 'order') updateLast((a) => ({ ...a, order: data }))
+        } else if (event === 'order') {
+          updateLast((a) => ({ ...a, order: data }))
+          setOrderId(data.order_id)
+          setOrderRefresh((n) => n + 1)
+        }
         else if (event === 'error') updateLast((a) => ({ ...a, error: data.message }))
       })
     } catch (err) {
       updateLast((a) => ({ ...a, error: (err as Error).message }))
     } finally {
       setBusy(false)
+      loadThreads()
       inputRef.current?.focus()
     }
   }
@@ -109,7 +148,33 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
     send(`I'll take ${o.name} (${o.dish_id}) from ${o.restaurant_name}`, undefined, `${o.name}, please`)
 
   return (
-    <div className="grid min-h-0 flex-1 lg:grid-cols-[1fr_320px]">
+    <div className="grid min-h-0 flex-1 lg:grid-cols-[240px_1fr_320px]">
+      <aside className="hidden min-h-0 flex-col border-r bg-muted/30 lg:flex">
+        <div className="p-3">
+          <Button variant="outline" className="w-full" onClick={startNewChat} disabled={busy}>
+            <MessageSquarePlus /> New chat
+          </Button>
+        </div>
+        <p className="px-4 pb-1 text-xs font-medium text-muted-foreground">Your chats</p>
+        <nav className="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto px-2 pb-3">
+          {threads.map((t) => (
+            <button
+              key={t.thread_id}
+              title={t.title}
+              onClick={() => openThread(t.thread_id)}
+              className={`grid rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted ${
+                t.thread_id === thread ? 'bg-muted font-medium' : ''
+              }`}
+            >
+              <span className="truncate">{t.title}</span>
+              <span className="text-[11px] font-normal text-muted-foreground">
+                {new Date(t.updated_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
+              </span>
+            </button>
+          ))}
+          {!threads.length && <p className="px-2 text-xs text-muted-foreground">No chats yet.</p>}
+        </nav>
+      </aside>
       <div className="flex min-h-0 flex-col">
         <div className="flex-1 overflow-y-auto px-4 py-6">
           <div className="mx-auto grid max-w-2xl gap-4">
@@ -119,6 +184,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                 <p className="text-lg font-medium">Hi {me.name ?? 'there'}, what are you craving?</p>
                 <p className="text-sm text-muted-foreground">
                   {me.diet} · {me.allergens.length ? `no ${me.allergens.join(', ')}` : 'no allergens'}
+                  {me.avoid.length ? ` · avoiding ${me.avoid.join(', ')}` : ''}
                   {me.default_budget ? ` · budget ${rupees(me.default_budget)}` : ''} · {me.city}
                 </p>
                 <div className="flex flex-wrap justify-center gap-2 pt-2">
@@ -192,8 +258,10 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
           )}
         </form>
       </div>
-      <aside className="hidden overflow-y-auto border-l bg-muted/30 p-4 lg:block">
+      <aside className="hidden overflow-y-auto border-l bg-muted/30 p-4 lg:grid lg:content-start lg:gap-4">
         <CartPanel cart={cart} />
+        {orderId && <OrderPanel orderId={orderId} refreshKey={orderRefresh} />}
+        <OrderHistory orders={orders} selected={orderId} onSelect={setOrderId} />
       </aside>
     </div>
   )
