@@ -266,11 +266,13 @@ def build_mcp() -> MCPServer:
 class McpBearerAuth:
     """ASGI wrapper: 401 for /mcp requests without a valid bearer token.
 
-    Paths other than /mcp pass straight through (they 404 inside the MCP app).
+    Other paths go to `fallback` (the web app's static files) if given, else to the MCP app
+    (which answers 404).
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, fallback: ASGIApp | None = None) -> None:
         self.app = app
+        self.fallback = fallback
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["path"].rstrip("/") == MCP_PATH:
@@ -288,4 +290,7 @@ class McpBearerAuth:
                 )
                 await response(scope, receive, send)
                 return
+        elif scope["type"] == "http" and self.fallback is not None:
+            await self.fallback(scope, receive, send)
+            return
         await self.app(scope, receive, send)

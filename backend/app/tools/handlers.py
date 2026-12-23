@@ -326,8 +326,9 @@ def get_menu(db: Session, user: User, restaurant_id: str) -> Menu:
 # ---------- cart ----------
 
 
-def _cart(db: Session, user: User) -> Cart:
-    cart = db.scalar(select(Cart).where(Cart.user_id == user.id))
+def _cart(db: Session, user: User, lock: bool = False) -> Cart:
+    stmt = select(Cart).where(Cart.user_id == user.id)
+    cart = db.scalar(stmt.with_for_update() if lock else stmt)
     if cart is None:
         cart = Cart(user_id=user.id)
         db.add(cart)
@@ -354,10 +355,12 @@ def _line_items(lines: list[tuple[CartItem, Dish]]) -> list[LineItem]:
     ]
 
 
-def _cart_hash(restaurant_id: str | None, lines: list[tuple[CartItem, Dish]]) -> str:
-    """Sorted by dish id, so the order items were added in never matters."""
+def _cart_hash(restaurant_id: str | None, lines: list[tuple[CartItem, Dish]], user: User) -> str:
+    """Restaurant, items (sorted by dish id, so adding order never matters) and the delivery
+    point: a preview shown for one address can't place an order to another."""
     items = ",".join(sorted(f"{d.id}:{i.qty}" for i, d in lines))
-    return hashlib.sha256(f"{restaurant_id}|{items}".encode()).hexdigest()
+    where = f"{user.address_text}|{user.lat}|{user.lng}"
+    return hashlib.sha256(f"{restaurant_id}|{items}|{where}".encode()).hexdigest()
 
 
 def _warnings(user: User, restaurant: Restaurant | None, dishes: list[Dish], total: int) -> list:
@@ -404,10 +407,12 @@ def _cart_view(db: Session, user: User, cart: Cart) -> CartView:
     )
 
 
-def _empty_cart(db: Session, cart: Cart) -> None:
-    db.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
+def _empty_cart(db: Session, cart: Cart) -> int:
+    """Returns how many cart lines were removed."""
+    removed = db.execute(delete(CartItem).where(CartItem.cart_id == cart.id)).rowcount
     cart.restaurant_id = None
     cart.updated_at = utcnow()
+    return removed
 
 
 def view_cart(db: Session, user: User) -> CartView:
@@ -507,7 +512,7 @@ def preview_order(db: Session, user: User) -> OrderPreview:
     acks = required_acks(total, user)
     confirmation = Confirmation(
         user_id=user.id,
-        cart_hash=_cart_hash(restaurant.id, lines),
+        cart_hash=_cart_hash(restaurant.id, lines, user),
         total=total,
         required_acks=acks,
         expires_at=utcnow() + timedelta(seconds=settings.confirmation_ttl_seconds),
@@ -589,15 +594,17 @@ def place_order(db: Session, user: User, confirmation_id: str, acks: list[str]) 
             {"confirmation_id": confirmation_id},
         )
 
-    cart = _cart(db, user)
+    # Lock the cart too: two different previews of one cart must not both become orders.
+    cart = _cart(db, user, lock=True)
     lines = _lines(db, cart)
     total = sum(i.qty * d.price for i, d in lines)
-    if not lines or _cart_hash(cart.restaurant_id, lines) != confirmation.cart_hash:
-        raise TwiggyError(
-            "CART_CHANGED",
-            "The cart changed after the preview. Call preview_order again and show the user "
-            "the new preview.",
-        )
+    cart_changed = TwiggyError(
+        "CART_CHANGED",
+        "The cart or delivery address changed after the preview. Call preview_order again "
+        "and show the user the new preview.",
+    )
+    if not lines or _cart_hash(cart.restaurant_id, lines, user) != confirmation.cart_hash:
+        raise cart_changed
     if total != confirmation.total:
         raise TwiggyError(
             "CART_CHANGED",
@@ -647,8 +654,11 @@ def place_order(db: Session, user: User, confirmation_id: str, acks: list[str]) 
         eta_minutes=prep + travel,
         placed_at=now,
     )
+    # Second guard (works on SQLite too): the items we checked must still be there to consume.
+    if _empty_cart(db, cart) != len(lines):
+        db.rollback()
+        raise cart_changed
     db.add(order)
-    _empty_cart(db, cart)
     db.commit()
     return PlacedOrder(
         order_id=str(order.id),

@@ -17,6 +17,13 @@ class Settings(BaseSettings):
     high_value_threshold: int = 2000  # rupees; above this place_order needs the HIGH_VALUE ack
     sim_speed: float = 1.0  # order simulator speed-up for demos (10 = ten times faster)
 
+    # Genie's LLM (the MCP server needs none). Gemini first, Groq as the fallback.
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-3.8-flash"
+    groq_api_key: str | None = None
+    groq_model: str = "openai/gpt-oss-120b"
+    llm_timeout_seconds: float = 30
+
     @property
     def sqlalchemy_url(self) -> str:
         """Supabase/Heroku-style URLs -> SQLAlchemy URL using the psycopg 3 driver."""

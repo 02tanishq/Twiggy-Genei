@@ -12,3 +12,7 @@ services:
         sync: false
       - key: JWT_SECRET
         generateValue: true
+      - key: GEMINI_API_KEY # Genie's LLM (aistudio.google.com); the MCP server needs none
+        sync: false
+      - key: GROQ_API_KEY # fallback LLM (console.groq.com)
+        sync: false

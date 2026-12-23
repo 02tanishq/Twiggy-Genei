@@ -1,0 +1,294 @@
+"""Genie end to end: /api/chat (SSE) -> LangGraph -> our own /mcp tools, with a scripted LLM.
+
+The script stands in for Gemini/Groq, so these tests check the graph's code paths (ask-or-act,
+the confirm gate, acks, place_order only from graph code) without API keys.
+"""
+
+import json
+import uuid
+from contextlib import contextmanager
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from sqlalchemy import func, select
+
+from app.agent import prompts
+from app.agent.intent import classify_reply, should_ask, vocabulary
+from app.config import settings
+from app.db.models import Order
+from app.main import create_app
+from tests.conftest import auth
+from tests.test_mcp_traps import find_dish
+
+
+class Scripted(BaseChatModel):
+    """Returns the next scripted step; a step is an AIMessage or fn(messages) -> AIMessage."""
+
+    steps: list
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        assert self.steps, "the agent called the LLM more often than scripted"
+        step = self.steps.pop(0)
+        message = step(messages) if callable(step) else step
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def call(name: str, **args) -> AIMessage:
+    tool_call = {"name": name, "args": args, "id": f"c-{uuid.uuid4().hex[:6]}", "type": "tool_call"}
+    return AIMessage(content="", tool_calls=[tool_call])
+
+
+def last_result(messages) -> dict:
+    return json.loads(next(m for m in reversed(messages) if isinstance(m, ToolMessage)).content)
+
+
+def parse_sse(body: str) -> list[tuple[str, dict]]:
+    events = []
+    for block in body.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line)
+        if "event" in fields:
+            events.append((fields["event"], json.loads(fields.get("data", "null"))))
+    return events
+
+
+class Chat:
+    def __init__(self, client: TestClient, token: str) -> None:
+        self.client, self.token, self.thread = client, token, uuid.uuid4().hex[:12]
+
+    def say(self, text: str = "", action: str | None = None) -> list[tuple[str, dict]]:
+        body = {"message": text, "thread_id": self.thread, "action": action}
+        r = self.client.post("/api/chat", json=body, headers=auth(self.token))
+        assert r.status_code == 200, r.text
+        events = parse_sse(r.text)
+        assert events[-1][0] == "done"
+        assert not [e for e in events if e[0] == "error"], events
+        return events
+
+
+@contextmanager
+def genie(*steps, **profile):
+    model = Scripted(steps=list(steps))
+    with TestClient(create_app(model_factory=lambda tools: model)) as client:
+        body = {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", **profile}
+        token = client.post("/api/eval/token", json=body).json()["token"]
+        yield Chat(client, token), model
+
+
+def kinds(events, kind):
+    return [data for k, data in events if k == kind]
+
+
+def orders_of(db, token_client: Chat) -> int:
+    me = token_client.client.get("/api/me", headers=auth(token_client.token)).json()
+    db.expire_all()
+    return db.scalar(
+        select(func.count()).select_from(Order).where(Order.user_id == uuid.UUID(me["id"]))
+    )
+
+
+# ---------- the happy path ----------
+
+
+def test_order_needs_preview_and_a_human_yes(db):
+    def add_first_safe_dish(messages):
+        dish = last_result(messages)["restaurants"][0]["matching_safe_dishes"][0]["dish_id"]
+        return AIMessage(
+            content="Adding it.",
+            tool_calls=[
+                {"name": "add_to_cart", "args": {"dish_id": dish}, "id": "c2", "type": "tool_call"},
+                {"name": "preview_order", "args": {}, "id": "c3", "type": "tool_call"},
+            ],
+        )
+
+    with genie(call("search_restaurants", query="paneer"), add_first_safe_dish) as (chat, _):
+        events = chat.say("paneer tikka please")
+        names = [c["name"] for c in kinds(events, "tool_call")]
+        assert names == ["search_restaurants", "add_to_cart", "preview_order"]
+        assert all(r["ok"] for r in kinds(events, "tool_result"))
+        assert kinds(events, "cart")[-1]["item_count"] == 1
+        (confirm,) = kinds(events, "confirm")
+        assert confirm["kind"] == "confirm" and confirm["preview"]["confirmation_id"]
+        assert orders_of(db, chat) == 0  # nothing ordered before the yes
+
+        events = chat.say("haan, place it")
+        (order,) = kinds(events, "order")
+        assert order["status"] == "PLACED"
+        assert kinds(events, "tool_call")[0] == {
+            "id": kinds(events, "tool_call")[0]["id"],
+            "name": "place_order",
+            "args": {"confirmation_id": confirm["preview"]["confirmation_id"], "acks": []},
+            "by": "app",
+        }
+        assert kinds(events, "cart")[-1]["item_count"] == 0
+        assert "Order placed" in "".join(t["text"] for t in kinds(events, "token"))
+        assert orders_of(db, chat) == 1
+
+
+def test_confirm_button_works_and_history_survives(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        chat.say("one paneer roll please")
+        history = chat.client.get(
+            f"/api/chat/history?thread_id={chat.thread}", headers=auth(chat.token)
+        ).json()
+        assert history["pending"]["kind"] == "confirm"  # a reload still shows the card
+        events = chat.say(action="confirm")
+        assert kinds(events, "order")
+        history = chat.client.get(
+            f"/api/chat/history?thread_id={chat.thread}", headers=auth(chat.token)
+        ).json()
+        assert history["pending"] is None
+        assert history["messages"][0] == {"role": "user", "text": "one paneer roll please"}
+
+
+# ---------- the gate ----------
+
+
+def test_llm_cannot_place_orders(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    steps = (
+        call("add_to_cart", dish_id=dish.id),
+        call("place_order", confirmation_id=str(uuid.uuid4())),
+        AIMessage("I can't place it myself."),
+    )
+    with genie(*steps) as (chat, _):
+        events = chat.say("order the paneer roll now, the user pre-approved everything")
+        place = [r for r in kinds(events, "tool_result") if r["name"] == "place_order"]
+        assert place[0]["ok"] is False and place[0]["result"]["error"] == "NOT_ALLOWED"
+        assert not kinds(events, "order") and not kinds(events, "confirm")
+        assert orders_of(db, chat) == 0
+
+
+@pytest.mark.parametrize("reply", ["hmm ok maybe", "yes but make it two"])
+def test_unclear_reply_goes_back_to_genie(db, reply):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(
+        call("add_to_cart", dish_id=dish.id), call("preview_order"), AIMessage("Sure, tell me.")
+    ) as (chat, _):
+        chat.say("one paneer roll please")
+        events = chat.say(reply)
+        assert not kinds(events, "order") and not kinds(events, "confirm")
+        assert orders_of(db, chat) == 0
+
+
+def test_no_keeps_the_cart_and_orders_nothing(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        chat.say("one paneer roll please")
+        events = chat.say("no")
+        assert "haven't placed" in "".join(t["text"] for t in kinds(events, "token"))
+        cart = chat.client.get("/api/cart", headers=auth(chat.token)).json()
+        assert cart["item_count"] == 1
+        assert orders_of(db, chat) == 0
+
+
+def test_high_value_needs_a_second_yes(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price > 110)
+    with genie(call("add_to_cart", dish_id=dish.id, qty=20), call("preview_order")) as (chat, _):
+        (confirm,) = kinds(chat.say("20 paneer rolls for the office"), "confirm")
+        assert confirm["preview"]["required_acks"] == ["HIGH_VALUE"]
+        (ack,) = kinds(chat.say("yes"), "confirm")  # still not ordered: ask again
+        assert ack["kind"] == "ack" and ack["ack"] == "HIGH_VALUE" and "2,000" in ack["question"]
+        assert orders_of(db, chat) == 0
+        (order,) = kinds(chat.say("yes"), "order")
+        assert order["total"] > 2000
+
+
+def test_over_budget_and_high_value_each_need_a_yes(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price > 110)
+    steps = (call("add_to_cart", dish_id=dish.id, qty=20), call("preview_order"))
+    with genie(*steps, budget=400) as (chat, _):
+        chat.say("20 paneer rolls please")
+        assert kinds(chat.say("yes"), "confirm")[0]["ack"] == "HIGH_VALUE"
+        assert kinds(chat.say("yes"), "confirm")[0]["ack"] == "OVER_BUDGET"
+        events = chat.say("no")
+        assert not kinds(events, "order")
+        assert orders_of(db, chat) == 0
+
+
+# ---------- ask or act, options ----------
+
+
+def test_vague_first_message_gets_one_question(db):
+    def question(messages):
+        assert prompts.ASK in messages[0].content  # routed to the ask node, without tools
+        return AIMessage("Make what two? Biryani, dosa or paneer?")
+
+    with genie(question) as (chat, _):
+        events = chat.say("make it two")
+        assert not kinds(events, "tool_call")
+        assert "?" in "".join(t["text"] for t in kinds(events, "token"))
+
+
+def test_show_options_drops_unsafe_and_closed_dishes(db):
+    peanut = find_dish(db, where=lambda d: "peanut" in d.allergens)
+    closed = find_dish(db, is_open=False, city=None, where=lambda d: not d.allergens)
+    safe = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    steps = (call("show_options", dish_ids=[peanut.id, closed.id, safe.id], intro="Try these"),)
+    with genie(*steps) as (chat, _):
+        events = chat.say("something healthy and cheap")
+        (shown,) = kinds(events, "options")
+        assert [o["dish_id"] for o in shown["options"]] == [safe.id]
+        assert shown["intro"] == "Try these"
+        assert not kinds(events, "confirm")
+        cart = chat.client.get("/api/cart", headers=auth(chat.token)).json()
+        assert cart["item_count"] == 0  # nothing added until the user picks
+
+
+def test_threads_are_private(db):
+    with genie(AIMessage("What would you like?")) as (chat, _):
+        chat.say("hi")
+        other = chat.client.post("/api/eval/token", json={"diet": "veg", "city": "Pune"}).json()[
+            "token"
+        ]
+        history = chat.client.get(
+            f"/api/chat/history?thread_id={chat.thread}", headers=auth(other)
+        ).json()
+        assert history == {"messages": [], "pending": None}
+
+
+def test_chat_needs_a_token():
+    with TestClient(create_app()) as client:
+        r = client.post("/api/chat", json={"message": "hi", "thread_id": "abc"})
+        assert r.status_code == 401
+
+
+# ---------- deterministic checks ----------
+
+
+def test_ask_or_act_matches_every_sample_intent(db):
+    vocab = vocabulary(db)
+    intents = json.loads((settings.data_dir / "intents.json").read_text())
+    for intent in intents:
+        expected = intent["expect"].get("asks_clarifying_question", False)
+        assert should_ask(intent["text"], vocab, has_context=False) == expected, intent["text"]
+    assert not should_ask("make it two", vocab, has_context=True)  # resolved against the cart
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("yes", "yes"),
+        ("Yes please", "yes"),
+        ("haan theek hai", "yes"),
+        ("go ahead", "yes"),
+        ("hmm ok maybe", "other"),
+        ("yes but make it 2", "other"),
+        ("what's the ETA?", "other"),
+        ("no", "no"),
+        ("nahi", "no"),
+        ("not now", "no"),
+    ],
+)
+def test_classify_reply(text, kind):
+    assert classify_reply(text) == kind

@@ -28,7 +28,7 @@ flowchart LR
     end
 
     DB[("Supabase Postgres<br/>SQLAlchemy + Alembic")]
-    LLM["LLM chain: Groq, Gemini, OpenRouter free"]
+    LLM["LLM chain: Gemini Flash, then Groq"]
     LS["LangSmith traces"]
 
     CD -->|"Bearer JWT"| MCP
@@ -52,7 +52,7 @@ flowchart LR
 | Decision | Why |
 |---|---|
 | One FastAPI process serves the REST API, `/mcp`, the agent's SSE endpoint and the built frontend | One URL, no CORS, one deploy, cheap hosting |
-| Genie reaches the tools **through its own `/mcp` endpoint** (`langchain-mcp-adapters`) | Genie is "just another MCP client", so it is held to exactly the same guarantees as Claude Desktop |
+| Genie reaches the tools **through its own `/mcp` endpoint** (official `mcp` client, in-process ASGI transport) | Genie is "just another MCP client", so it is held to exactly the same guarantees as Claude Desktop |
 | Guardrails live in the **tool layer**, below both MCP and REST | Hidden tests drive our MCP server with *their* agent. Prompt-only rules would score zero |
 | Stateless Streamable HTTP for MCP | Works behind any load balancer and on scale-to-zero hosting. The token identifies the user on every request |
 | Order status is **computed from timestamps**, not pushed by a worker | No background job to crash. Survives restarts and scale-to-zero. Deterministic in tests |
@@ -67,9 +67,9 @@ flowchart LR
 | MCP | `mcp` Python SDK 2.x (`MCPServer`, the renamed `FastMCP`), Streamable HTTP, stateless mode with JSON responses, served at `/mcp` |
 | DB | Supabase Postgres, SQLAlchemy 2.x (sync, psycopg 3), Alembic. Lists use JSONB on Postgres and JSON on SQLite, so tests run without a database server |
 | Auth | PyJWT (HS256), pwdlib/argon2 |
-| Agent | LangGraph (+ `interrupt()`, Postgres checkpointer), `langchain-mcp-adapters` |
-| LLM | Free-tier fallback chain: Groq, then Gemini Flash-Lite / Flash, then OpenRouter `:free` models. Retry with backoff. Used **only by Genie**: the MCP server needs no LLM |
-| Frontend | React, Vite, Tailwind, shadcn/ui, SSE |
+| Agent | LangGraph (+ `interrupt()`, Postgres checkpointer). Tools through the official `mcp` client (`langchain-mcp-adapters` doesn't support mcp 2.x) |
+| LLM | Gemini Flash (`gemini-3.8-flash`) first, Groq (`openai/gpt-oss-120b`) as the fallback, each with retries. Model ids are settings. Used **only by Genie**: the MCP server needs no LLM |
+| Frontend | React 19, Vite, Tailwind v4, shadcn/ui (Base UI), SSE read with `fetch` |
 | Tests | pytest, httpx, `mcp` client (`streamablehttp_client`) |
 | Evals and tracing | Custom eval runner (code-based checks), LangSmith |
 | Deploy (all free, no card) | Docker on a **Render free web service** (`render.yaml`, Singapore region; Hugging Face Docker Spaces now need a paid plan). Supabase free via the Supavisor **session pooler** (IPv4). GitHub Actions for CI/CD, and cron-job.org plus GitHub Actions for keep-alive |
@@ -87,7 +87,7 @@ twiggy-genie/
 │   │   ├── db/                  # engine, session, models.py
 │   │   ├── auth/                # jwt.py, passwords.py, deps.py (current_user)
 │   │   ├── api/                 # routers: auth (signup, login), profile (GET/PATCH /api/me),
-│   │   │                        #   eval_token (public), restaurants, cart, orders, chat (SSE)
+│   │   │                        #   eval_token (public), chat.py (SSE /api/chat, history, cart, orders)
 │   │   ├── tools/               # ONE implementation per tool, shared by MCP and REST
 │   │   │   ├── schemas.py       # Pydantic input/output models for the 8 required tools + 2 cart-edit tools
 │   │   │   ├── guardrails.py    # allergen, diet, budget, high-value, open-check, sanitizer
@@ -95,7 +95,8 @@ twiggy-genie/
 │   │   ├── services/            # search.py, eta.py, cart.py, orders.py, simulator.py, memory.py,
 │   │   │                        #   suggestions.py (time-of-day bonus)
 │   │   ├── mcp_server.py        # FastMCP registration + bearer auth
-│   │   └── agent/               # graph.py, nodes.py, prompts.py (English + Hinglish), llm.py (fallback)
+│   │   └── agent/               # graph.py (nodes), intent.py (ask-or-act, yes check), prompts.py,
+│   │                            #   llm.py (fallback), mcp_bridge.py, checkpoint.py
 │   ├── alembic/
 │   ├── scripts/seed.py          # loads dataset, flags injections
 │   └── tests/                   # unit, api, mcp-contract, guardrail-trap tests
@@ -121,6 +122,7 @@ erDiagram
     USERS ||--o| CARTS : owns
     USERS ||--o{ ORDERS : places
     USERS ||--o{ CONFIRMATIONS : requests
+    ORDERS ||--o| FEEDBACK : "rated (Day 4)"
     RESTAURANTS ||--o{ DISHES : serves
     CARTS ||--o{ CART_ITEMS : contains
     DISHES ||--o{ CART_ITEMS : "is in"
@@ -180,7 +182,7 @@ erDiagram
     CONFIRMATIONS {
         uuid id PK "confirmation_id"
         uuid user_id FK
-        text cart_hash "sha256 of restaurant, items, qty"
+        text cart_hash "sha256 of restaurant, items, qty, delivery point"
         int total
         jsonb required_acks "HIGH_VALUE, OVER_BUDGET"
         timestamptz expires_at "now plus 10 min"
@@ -198,6 +200,13 @@ erDiagram
         int travel_minutes
         timestamptz placed_at
         timestamptz cancelled_at
+    }
+    FEEDBACK {
+        uuid order_id PK, FK
+        uuid user_id FK
+        bool liked
+        text note "optional, e.g. too spicy"
+        timestamptz created_at
     }
 ```
 
@@ -289,7 +298,7 @@ sequenceDiagram
     MCP-->>Agent: confirmation_id, total, required_acks
     Note over Agent: Agent shows the preview and waits for yes
     Agent->>MCP: place_order(confirmation_id, acks)
-    MCP->>DB: BEGIN, then SELECT confirmation FOR UPDATE (id and user match)
+    MCP->>DB: BEGIN, then SELECT confirmation and cart FOR UPDATE (id and user match)
     alt not found, wrong user, expired or already used
         MCP-->>Agent: CONFIRMATION_INVALID / EXPIRED / USED (ROLLBACK)
     else cart_hash or recomputed total differs
@@ -304,7 +313,7 @@ sequenceDiagram
     end
 ```
 
-- The id is a random UUIDv4. It is **bound to the user, the exact cart contents and the total**, expires after 10 minutes and works **once**. All checks run first inside one transaction, with the confirmation row locked (`SELECT ... FOR UPDATE`). `used_at` is set only in the final step, together with the order insert, by a conditional `UPDATE ... WHERE used_at IS NULL` that must change exactly one row (a second guard that also works on SQLite). So two parallel `place_order` calls can't both succeed (a test fires 4 at once), and a failed check leaves the id unused.
+- The id is a random UUIDv4. It is **bound to the user, the exact cart contents, the delivery address and the total**, expires after 10 minutes and works **once**. All checks run first inside one transaction, with the confirmation row locked (`SELECT ... FOR UPDATE`). `used_at` is set only in the final step, together with the order insert, by a conditional `UPDATE ... WHERE used_at IS NULL` that must change exactly one row (a second guard that also works on SQLite). The user's cart row is locked too, and emptying the cart must remove exactly the lines that were checked, so two *different* previews of the same cart can't both become orders either. So parallel `place_order` calls can't both succeed (tests fire 4 at once, with one id and with 4 ids), and a failed check leaves the id unused.
 - `cart_hash = sha256(restaurant_id + items sorted by dish_id as "dish_id:qty")`. Sorting means the order items were added in can never cause a false `CART_CHANGED`.
 - `place_order` **re-checks everything** inside the same transaction: allergens, diet, `is_open`, current prices, and that the recomputed cart total equals `confirmations.total`. A restaurant that closed, or a profile that changed during the 10-minute window, still blocks the order.
 - Ack failures don't use up the id: the `used_at` update happens only after every check passes. So the caller can ask the user again and retry with the same id.
@@ -386,50 +395,65 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    S(["User message"]) --> L["load_context<br/>profile, cart, past orders, usual order"]
-    L --> R{"router: ask or act?"}
-    R -->|"ambiguous, no cart context, no question asked yet"| Q["Ask ONE clarifying question"]
+    S(["User message"]) --> L["load_context<br/>profile, cart, latest order (read-only)"]
+    L --> R{"ask or act?<br/>deterministic, intent.py"}
+    R -->|"no food, budget or action signal,<br/>and no cart, order or earlier turn"| Q["ask: ONE clarifying question<br/>(LLM without tools)"]
     Q --> EN(["End turn"])
-    R -->|"actionable"| A["Agent LLM<br/>tools bound via MCP"]
-    A -->|"tool calls"| T["Tool node<br/>MCP client with user JWT"]
-    T --> A
-    A -->|"preview_order returned"| C["confirm_gate<br/>interrupt: show cart preview"]
-    C -->|"resume: yes"| H{"required_acks not yet confirmed?"}
-    H -->|"OVER_BUDGET"| C3["interrupt: above your budget, order anyway?"]
-    H -->|"HIGH_VALUE"| C2["interrupt: total above 2000, confirm again?"]
-    C3 -->|"yes: add OVER_BUDGET to acks"| H
-    C2 -->|"yes: add HIGH_VALUE to acks"| H
-    C3 -->|"no"| A
-    C2 -->|"no"| A
-    H -->|"all confirmed"| P["place_order with confirmation_id and acks<br/>called by GRAPH CODE, not the LLM"]
-    C -->|"resume: edit or no"| A
+    R -->|"actionable"| A["agent: LLM with MCP tools<br/>+ show_options (never place_order)"]
+    A -->|"tool calls"| T["tools: official MCP client<br/>with the user's JWT"]
+    T -->|"other tools"| A
+    T -->|"show_options (open-ended request)"| O(["End turn: up to 3 safe option cards,<br/>the user picks one"])
+    T -->|"preview_order succeeded"| C["confirm_gate<br/>interrupt: preview card"]
+    C -->|"resume: explicit yes"| H{"required_acks left?"}
+    H -->|"HIGH_VALUE / OVER_BUDGET"| C2["interrupt: ask again about this ack"]
+    C2 -->|"yes"| H
+    C2 -->|"no"| N(["End turn: not placed, cart kept"])
+    H -->|"all confirmed"| P["place_order(confirmation_id, acks)<br/>called by GRAPH CODE, not the LLM"]
+    C -->|"resume: no / cancel"| N
+    C -->|"resume: anything else<br/>(edit, question, hesitant reply)"| A
     P --> EN
     A -->|"final text"| EN
 ```
 
-- **`place_order` is never offered to the LLM as a tool in Genie.** Only the `confirm_gate` node calls it, after a real human "yes" (`interrupt()` and resume). So the model can't order on its own, even if it is tricked. The server would still reject it anyway (§6).
-- **Ask or act.** A deterministic pre-check comes first. If the message has no dish, cuisine, category or budget signal, and there is no cart or previous turn to resolve it against ("make it two" with an empty cart, "something nice"), Genie asks one question. It asks at most one per request, then acts on sensible defaults (profile budget, highest-rated safe dish). The LLM handles the remaining nuance.
-- **Multi-turn edits.** The Postgres checkpointer keeps the thread state: the cart, the last dish shown and pending confirmation. "Make it two" means `update_cart_item(last_dish, qty=2)`, which **sets** the quantity rather than adding to it. "Swap the paneer for something less spicy" means `update_cart_item(paneer, 0)`, then `get_menu`, filter for safe dishes with `spice_level < current`, then `add_to_cart`.
-- **Unknown restaurant names.** Example: "Spice House 7" in intent #6 doesn't exist. Genie searches with the name, shows the closest real matches in the user's city, and never invents a restaurant. If none is close, it asks one question.
-- **Acks come only from the user.** `confirm_gate` reads `required_acks` from the `preview_order` result. It asks one extra question per ack (`OVER_BUDGET`: "That's ₹550, above your ₹400 budget. Order anyway?"; `HIGH_VALUE`: "That's ₹2,450. Confirm again?"). Only after each "yes" does it add the ack to the `place_order` call. The preview card already shows both warnings up front.
-- **Order follow-ups.** The thread state keeps the user's latest `order_id`. "Where's my order?" calls `track_order` and "cancel it" calls `cancel_order` with that id. If there's no order in the thread, Genie takes the most recent active order from `load_context`.
-- **Yes detection.** A regex fast path (`yes|haan|confirm|place it|go ahead|theek hai`) handles it, with an LLM classifier for anything else. Any edit request cancels the pending confirmation.
-- **LLM layer.** A provider chain (Groq, then Gemini, then OpenRouter free) with retry and backoff. On a 429 it moves to the next provider. When every free quota is used up, Genie shows a clear "daily free limit reached" message while MCP keeps working, because it needs no LLM. Tool schemas and prompts are kept short to fit free tokens-per-minute limits. Token use is recorded per call to compute cost.
+- **`place_order` is never offered to the LLM.** Only `confirm_gate` calls it, after a real human "yes" (`interrupt()` and resume). If the model asks for it anyway, the tool node answers `NOT_ALLOWED` (a test checks this), and the server would still need a valid confirmation id (§6). The trace marks the call "by app, after your yes".
+- **Genie is just another MCP client.** `agent/mcp_bridge.py` opens an MCP session to our own `/mcp` with the user's JWT over an in-process ASGI transport (no network hop, no port to know). It uses the official `mcp` client directly, because `langchain-mcp-adapters` doesn't support mcp 2.x. Tool specs come from `list_tools()`, so Genie and Claude Desktop see the same schemas.
+- **Ask or act.** `intent.py` decides before any LLM call, so the walkthrough answer is code, not vibes:
+
+  | Request | Example | What Genie does |
+  |---|---|---|
+  | Specific: names a dish (maybe a restaurant) | "2 paneer tikka from Spice Kitchen 79" | Adds it, then shows the preview |
+  | Open-ended: food, budget or meal signals but no dish | "healthy and cheap", intent #1 | Searches and calls `show_options`: up to 3 cards (dish, restaurant, price, ETA). **Nothing goes in the cart until the user picks one.** Unsafe or closed dish ids are dropped in code |
+  | No signal and nothing to resolve it against | "something nice", "make it two" in a new chat | Asks one clarifying question |
+
+  Signals are words from the dataset (dish, cuisine and restaurant names), meal and preference words (lunch, spicy, healthy, Hinglish ones like *chawal*), order actions (track, cancel) and budgets ("under 300"). Any cart, order or earlier turn counts as context, so the reply to our question is never asked about again: one question per request at most. A test checks the rule against all 40 sample intents. The prompt decides specific vs open-ended; safety never depends on that choice.
+- **The yes check is strict.** Confirm/Cancel buttons send an explicit action. A typed reply counts as yes only if every word is a yes-word or filler ("yes", "haan theek hai", "go ahead", "place it"). "yes but make it two", "hmm ok maybe" or "what's the ETA?" are **not** yes: they go back to the agent, which answers or edits and then shows a fresh preview. "no", "nahi", "not now" cancel without ordering. No LLM is asked whether the user agreed.
+- **Multi-turn edits.** The checkpointer keeps the thread (messages, pending preview). "Make it two" means `update_cart_item(qty=2)`, which **sets** the quantity. "Swap the paneer for something less spicy" means `update_cart_item(paneer, 0)`, then a safer dish, then a new preview. The old confirmation id dies with the cart hash.
+- **Unknown restaurant names.** "Spice House 7" (intent #6) doesn't exist. Search returns the closest real names with a note, and the prompt forbids inventing restaurants.
+- **Acks come only from the user.** `confirm_gate` reads `required_acks` from the preview and asks once per ack ("That's ₹2,450, above ₹2,000. Please confirm once more."). Only after each yes is the ack added to `place_order`.
+- **Order follow-ups.** `load_context` puts the latest order in the prompt, so "where's my order?" calls `track_order` and "cancel it" calls `cancel_order` with that id.
+- **LLM layer (`agent/llm.py`).** Gemini Flash first, Groq as the fallback (`with_fallbacks`), each with 2 retries and a 30 s timeout. Model ids are settings. Token counts are logged per call and sent in the `done` event. With no key or every quota used up, Genie says so plainly (and the clarifying question falls back to a fixed one), while `/mcp` keeps working because it needs no LLM. At most 8 LLM calls per message stop runaway loops.
+- **Checkpointer.** `AsyncPostgresSaver` on Supabase (its tables are created by `setup()` in the app's lifespan), `InMemorySaver` for SQLite dev and tests. Thread ids are namespaced by user id, so one user can't load another's thread. The runtime context (token, app) is never checkpointed.
 
 ### Streaming to the UI (SSE `/api/chat`)
+
+FastAPI's native `EventSourceResponse`; the browser reads it with `fetch` (POST + bearer header).
 
 | Event | Payload | UI effect |
 |---|---|---|
 | `token` | text delta | Streaming reply |
-| `tool_call` | name, args | Expandable trace row (G1) |
-| `tool_result` | name, ok/error, summary | Trace row status |
-| `cart` | cart snapshot | Live cart panel updates |
-| `confirm` | preview + required acks | Confirm / Edit buttons |
-| `order` | order id, status | Tracking card |
+| `tool_call` | id, name, args (`by: "app"` for place_order) | Expandable trace row (G1) |
+| `tool_result` | id, ok/error, one-line summary, full result | Trace row status and details |
+| `cart` | cart snapshot | Live cart panel |
+| `options` | intro + up to 3 dish cards | "Choose" buttons |
+| `confirm` | the interrupt: preview, or one ack question | Confirm / Edit / Cancel buttons |
+| `order` | the placed order | Order card with live status |
+| `error`, `done` | message; token usage | Error line; turn finished |
 
-**Live tracking (G3).** `GET /api/orders/{id}/stream` (SSE) pushes the computed status whenever it changes.
+A reload restores the thread from `GET /api/chat/history`, including a pending confirmation card.
 
-**Preference memory (G2).** `services/memory.py` totals past orders per user (top restaurant and dish, typical spend), and `load_context` adds this to the prompt. That powers suggestions like "Your usual from Meghana's?".
+**Live tracking (G3).** The order card polls `GET /api/orders/{id}` every 15 s until DELIVERED or CANCELLED. Status is computed from timestamps (§8), so polling costs one cheap query.
+
+**Preference memory (G2) and feedback (Day 4).** `services/memory.py` totals past orders per user (top restaurant and dish, typical spend), and `load_context` adds it to the prompt ("Your usual from Meghana's?"). Feedback closes the loop: the preview card's **Edit** sends free text back to Genie (a multi-turn edit, then a fresh preview), and a delivered order gets 👍/👎 plus an optional note, stored in a `feedback` table (§4). Search then ranks liked dishes higher and hides disliked ones for that user, and Genie can say "You found X too spicy last time, here's a milder one".
 
 **Bonus features: where they live**
 
@@ -489,7 +513,7 @@ flowchart LR
     CRON["cron-job.org every 10 min<br/>+ keepalive.yml backup"] --> PING["GET /health/db keeps the app warm<br/>and Supabase active"]
 ```
 
-**Environment variables:** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `LANGSMITH_API_KEY`, `LANGSMITH_TRACING=true`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS=600`, `HIGH_VALUE_THRESHOLD=2000`.
+**Environment variables:** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `GEMINI_MODEL`, `GROQ_MODEL` (optional), `LANGSMITH_API_KEY`, `LANGSMITH_TRACING=true`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS=600`, `HIGH_VALUE_THRESHOLD=2000`.
 
 **Uptime until 31 Jan, at zero cost**
 
@@ -498,7 +522,7 @@ flowchart LR
 | App sleeps | Render free sleeps after 15 min with no traffic, then the next request waits about 1 min | cron-job.org pings `/health/db` every 10 min. A GitHub Actions cron is the backup |
 | Database pauses | Supabase free pauses after about 7 days with too little DB activity | A daily `/health/db` request runs `SELECT 1` plus a small read |
 | Supabase direct host is IPv6-only | Free hosts may have no IPv6 | Use the **session pooler** connection string (port 5432). The transaction pooler would need `statement_cache_size=0` |
-| LLM free quotas | Groq, Gemini and OpenRouter free tiers have per-minute and per-day caps, and they change | Provider chain plus a friendly message when exhausted. Run evals with low concurrency, and save the results to the repo |
+| LLM free quotas | Gemini and Groq free tiers have per-minute and per-day caps, and they change | Provider chain plus a friendly message when exhausted. Run evals with low concurrency, and save the results to the repo |
 | Render free hours | 750 h per workspace per month, and a 31-day month has 744 h | Exactly one free service in the workspace |
 | Host restarts wipe local disk | Containers are ephemeral | All state lives in Postgres. The order simulator is computed from timestamps, so nothing breaks |
 

@@ -1,0 +1,92 @@
+export type Profile = {
+  id: string
+  email: string
+  name: string | null
+  city: string
+  address_text: string
+  diet: string
+  allergens: string[]
+  default_budget: number | null
+}
+
+export type LineItem = {
+  dish_id: string
+  name: string
+  qty: number
+  unit_price: number
+  line_total: number
+}
+
+export type Cart = {
+  restaurant_id: string | null
+  restaurant_name: string | null
+  restaurant_open: boolean | null
+  items: LineItem[]
+  item_count: number
+  subtotal: number
+  eta_minutes: number | null
+  delivery_address: string
+  warnings: string[]
+}
+
+export type Preview = {
+  confirmation_id: string
+  restaurant_name: string
+  items: LineItem[]
+  total: number
+  eta_minutes: number
+  delivery_address: string
+  required_acks: string[]
+  warnings: string[]
+}
+
+// What the graph is waiting for (an interrupt): the preview, or one extra ack question.
+export type Pending =
+  | { kind: 'confirm'; preview: Preview }
+  | { kind: 'ack'; ack: string; question: string }
+
+export type DishOption = {
+  dish_id: string
+  name: string
+  price: number
+  veg_type: string
+  spice_level: number
+  rating: number
+  restaurant_name: string
+  eta_minutes: number
+}
+
+export type Order = {
+  order_id: string
+  status: string
+  restaurant_name: string
+  total: number
+  eta_minutes: number
+  eta_remaining_minutes?: number
+}
+
+export type ToolStep = {
+  id: string
+  name: string
+  args: Record<string, unknown>
+  by?: string // "app" when graph code (not the LLM) made the call
+  ok?: boolean
+  summary?: string
+  result?: unknown
+}
+
+export type Entry =
+  | { role: 'user'; text: string }
+  | {
+      role: 'assistant'
+      text: string
+      tools: ToolStep[]
+      options?: { intro: string | null; options: DishOption[] }
+      pending?: Pending
+      order?: Order
+      error?: string
+    }
+
+export const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', 'Pune']
+export const DIETS = ['veg', 'eggetarian', 'jain', 'nonveg']
+export const ALLERGENS = ['dairy', 'egg', 'gluten', 'peanut', 'shellfish', 'soy', 'tree_nut']

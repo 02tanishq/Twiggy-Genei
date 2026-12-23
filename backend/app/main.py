@@ -1,12 +1,25 @@
+import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.staticfiles import StaticFiles
 
-from app.api import auth, health
+from app.agent.checkpoint import open_checkpointer
+from app.agent.graph import build_graph
+from app.agent.llm import ModelFactory, chat_model
+from app.api import auth, chat, health
 from app.mcp_server import McpBearerAuth, build_mcp
+from app.tools.errors import TwiggyError
+
+logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
+logging.getLogger("genie").setLevel(logging.INFO)  # LLM calls, token counts, failures
+
+STATIC_DIR = Path(__file__).resolve().parents[1] / "static"  # the built frontend (Docker)
 
 
-def create_app() -> FastAPI:
+def create_app(model_factory: ModelFactory = chat_model) -> FastAPI:
     mcp = build_mcp()
     # Stateless + JSON responses: works behind any proxy and on scale-to-zero hosts.
     # host="0.0.0.0" turns off the SDK's localhost-only Host-header check, which would
@@ -14,18 +27,29 @@ def create_app() -> FastAPI:
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI):
         # A mounted Starlette app's own lifespan doesn't run, so start the MCP session
-        # manager here.
-        async with mcp.session_manager.run():
+        # manager here. The checkpointer keeps Genie's conversations (and pending
+        # confirmations) across turns and restarts.
+        async with mcp.session_manager.run(), open_checkpointer() as checkpointer:
+            app.state.genie = build_graph(checkpointer)
+            app.state.model_factory = model_factory
             yield
 
     app = FastAPI(title="Twiggy Genie", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(TwiggyError)
+    async def twiggy_error(_: Request, e: TwiggyError) -> JSONResponse:
+        return JSONResponse(e.payload, status_code=404 if e.code == "NOT_FOUND" else 400)
+
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(chat.router)
     # Mounted at "/" (last) rather than at "/mcp": a "/mcp" mount answers POST /mcp with a
-    # 307 redirect to /mcp/, which some MCP clients don't follow. The MCP app serves /mcp.
-    app.mount("/", McpBearerAuth(mcp_app))
+    # 307 redirect to /mcp/, which some MCP clients don't follow. The MCP app serves /mcp;
+    # every other path falls through to the web app.
+    static = StaticFiles(directory=STATIC_DIR, html=True) if STATIC_DIR.is_dir() else None
+    app.mount("/", McpBearerAuth(mcp_app, fallback=static))
     return app
 
 

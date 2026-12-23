@@ -7,13 +7,14 @@ from app.db.models import Restaurant
 router = APIRouter(tags=["health"])
 
 
-@router.get("/")
+@router.get("/api")
 def index() -> dict:
     return {
         "name": "Twiggy Genie",
         "mcp_endpoint": "/mcp",
         "test_token": "POST /api/eval/token",
         "docs": "/docs",
+        "web_app": "/",
     }
 
 

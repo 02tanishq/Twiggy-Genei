@@ -10,6 +10,7 @@ import math
 import uuid
 from datetime import timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -275,6 +276,25 @@ async def test_parallel_place_order_succeeds_once(live_url, db):
     assert codes <= {"CONFIRMATION_USED", "CART_CHANGED"}
 
 
+async def test_parallel_different_previews_of_one_cart_order_once(live_url, db):
+    """Two previews of the same cart give two valid ids; placing both at once must not
+    create two orders (the cart is consumed by the first)."""
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    token = eval_token(live_url)
+    async with connect(live_url, token) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        cids = [(await t.ok("preview_order"))["confirmation_id"] for _ in range(4)]
+
+    async def attempt(cid):
+        async with connect(live_url, token) as t:
+            return await t.session.call_tool("place_order", {"confirmation_id": cid})
+
+    results = await asyncio.gather(*(attempt(cid) for cid in cids))
+    assert sum(not r.is_error for r in results) == 1
+    codes = {json.loads(r.content[0].text)["error"] for r in results if r.is_error}
+    assert codes == {"CART_CHANGED"}
+
+
 async def test_expired_confirmation_is_rejected(live_url, db):
     dish = find_dish(db, where=lambda d: not d.allergens)
     async with user(live_url) as t:
@@ -313,6 +333,25 @@ async def test_price_change_after_preview_invalidates_it(live_url, db):
         finally:
             dish.price = original
             db.commit()
+
+
+async def test_address_change_after_preview_invalidates_it(live_url, db):
+    dish = find_dish(db, where=lambda d: not d.allergens)
+    token = eval_token(live_url)
+    async with connect(live_url, token) as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        cid = (await t.ok("preview_order"))["confirmation_id"]
+        moved = httpx.patch(
+            f"{live_url}/api/me",
+            json={"address_text": "Somewhere else, Bengaluru"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert moved.status_code == 200
+        err = await t.error("place_order", confirmation_id=cid)
+        assert err["error"] == "CART_CHANGED"
+        preview = await t.ok("preview_order")
+        assert preview["delivery_address"] == "Somewhere else, Bengaluru"
+        await t.ok("place_order", confirmation_id=preview["confirmation_id"])
 
 
 async def test_someone_elses_confirmation_is_invalid(live_url, db):

@@ -4,11 +4,11 @@ Order food from any AI assistant, over MCP. India AI Open, Round 2, AI Engineer 
 
 Twiggy Genie has three parts: a commerce API (restaurants, menus, carts, orders), a remote **MCP server** at `/mcp`, and **Genie**, a web agent that uses the same MCP tools. Every safety rule (allergens, diet, budget, confirmation before ordering, prompt-injection defence) is enforced in backend code, so it holds for any MCP client. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Status: Day 2.** Auth, profiles, the eval token and all MCP commerce tools with their guardrails are done and tested (67 tests, on SQLite and Postgres). The Genie web app comes next.
+> **Status: Day 3.** Auth, the eval token, all MCP commerce tools with their guardrails, and the Genie web app (streaming chat, tool trace, live cart, confirm before ordering) are done and tested (92 tests, on SQLite and Postgres). Evals come next.
 
 ## Live demo
 
-- Base URL: `https://twiggy-genei.onrender.com`
+- Genie web app: `https://twiggy-genei.onrender.com` (sign up, then chat)
 - MCP endpoint: `https://twiggy-genei.onrender.com/mcp`
 - API docs: `https://twiggy-genei.onrender.com/docs`
 
@@ -79,26 +79,39 @@ Errors come back as `isError: true` with JSON text an agent can act on:
 
 Codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `QUANTITY_LIMIT`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
 
+## Genie, the web app
+
+Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGraph agent that orders through the **same `/mcp` tools** as any other client, using your token, so every guardrail applies to it too.
+
+- **Asks or acts by rule** ([intent.py](backend/app/agent/intent.py)): a specific dish goes straight to the cart and a preview; an open-ended request ("something healthy and cheap") shows up to 3 safe option cards and adds nothing until you pick; a message with nothing to act on ("something nice") gets one clarifying question.
+- **Never orders on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order, and above ₹2,000 or over your budget it asks once more. "yes but make it two" is treated as an edit, not a yes.
+- **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order card tracks status.
+- **LLM:** Gemini Flash, falling back to Groq. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY` (both free). Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM.
+
 ## Run locally
 
-Needs [uv](https://docs.astral.sh/uv/). Without a `DATABASE_URL` it uses a local SQLite file.
+Needs [uv](https://docs.astral.sh/uv/) and Node 20+. Without a `DATABASE_URL` it uses a local SQLite file.
 
 ```bash
 uv sync
-cp .env.example .env              # optional: set DATABASE_URL (Supabase) and JWT_SECRET
+cp .env.example .env              # set GEMINI_API_KEY / GROQ_API_KEY for Genie; DATABASE_URL optional
 uv run alembic upgrade head       # create tables
 uv run python backend/scripts/seed.py
 uv run uvicorn app.main:app --app-dir backend --reload
 uv run python backend/scripts/mcp_smoke.py http://127.0.0.1:8000   # end-to-end order flow
 uv run pytest                     # tests (TEST_DATABASE_URL=postgresql://... to use Postgres)
+
+cd frontend && npm install
+npm run dev                       # web app on http://localhost:5173 (proxies /api to :8000)
+npm run build                     # or build it into backend/static, served by FastAPI at /
 ```
 
 ## Deploy (free)
 
-The app is one Docker container: [Dockerfile](Dockerfile) runs migrations and the idempotent seed on start, then serves on `$PORT`.
+The app is one Docker container: [Dockerfile](Dockerfile) builds the web app, then runs migrations and the idempotent seed on start and serves everything on `$PORT`.
 
 1. **Database:** create a free Supabase project. Copy the **Session pooler** connection string (Connect → Session pooler). The direct connection is IPv6-only.
-2. **App:** on Render, choose **New → Blueprint** and pick this GitHub repo. [render.yaml](render.yaml) creates one free Docker web service, generates `JWT_SECRET` and asks for `DATABASE_URL`. Every push to `main` redeploys.
+2. **App:** on Render, choose **New → Blueprint** and pick this GitHub repo. [render.yaml](render.yaml) creates one free Docker web service, generates `JWT_SECRET` and asks for `DATABASE_URL`, `GEMINI_API_KEY` and `GROQ_API_KEY`. Every push to `main` redeploys.
 3. **Check:** `uv run python backend/scripts/mcp_smoke.py https://twiggy-genei.onrender.com`
 4. **Keep awake:** Render's free tier sleeps after 15 minutes without traffic (the next request then waits about a minute). Add a [cron-job.org](https://cron-job.org) job that calls `https://twiggy-genei.onrender.com/health/db` every 5 minutes. This also keeps Supabase from pausing. As a backup, set the GitHub repository variable `LIVE_URL` and [keepalive.yml](.github/workflows/keepalive.yml) will ping the same URL.
 
@@ -107,9 +120,11 @@ One service running all month uses at most 744 of Render's 750 free hours, so ke
 ## Project layout
 
 ```
-backend/app/      FastAPI app: api/ (REST), auth/ (JWT, passwords), db/ (models, seed),
+backend/app/      FastAPI app: api/ (REST, chat SSE), auth/ (JWT, passwords), db/ (models, seed),
                   tools/ (handlers, guardrails, schemas, errors), services/ (eta, orders),
+                  agent/ (Genie: graph, ask-or-act, prompts, LLM chain, MCP bridge),
                   mcp_server.py, main.py
+frontend/         React + Vite + Tailwind + shadcn/ui web app (built into backend/static)
 backend/alembic/  database migrations
 backend/scripts/  seed.py, mcp_smoke.py
 backend/tests/    pytest suite
