@@ -516,3 +516,42 @@ def test_reply_language_is_decided_in_code(db, message, language):
 
     with genie(check) as (chat, _):
         chat.say(message)
+
+
+# ---------- the LLM provider chain ----------
+
+
+class _Fails:
+    def __init__(self, error: Exception) -> None:
+        self.error, self.calls = error, 0
+
+    async def ainvoke(self, messages):
+        self.calls += 1
+        raise self.error
+
+
+class _Answers:
+    async def ainvoke(self, messages):
+        return AIMessage("from the next model")
+
+
+async def _chain_call(chain):
+    return await chain.ainvoke([])
+
+
+def test_provider_chain_falls_back_and_skips_exhausted_models():
+    import asyncio
+
+    from app.agent import llm
+
+    daily = _Fails(RuntimeError("429 RESOURCE_EXHAUSTED ... GenerateRequestsPerDay"))
+    llm._cooling_until.clear()
+    chain = llm.ProviderChain([("gemini-a", daily), ("groq-b", _Answers())])
+    assert asyncio.run(_chain_call(chain)).content == "from the next model"
+    asyncio.run(_chain_call(chain))
+    assert daily.calls == 1  # out of quota for the day: skipped on the next call
+
+    broken = llm.ProviderChain([("only", _Fails(RuntimeError("500 server error")))])
+    with pytest.raises(llm.LLMUnavailable, match="only: RuntimeError"):
+        asyncio.run(_chain_call(broken))
+    llm._cooling_until.clear()

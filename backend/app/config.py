@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     gemini_fallback_model: str | None = "gemini-3.1-flash-lite"
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-120b"
+    groq_fallback_model: str | None = "openai/gpt-oss-20b"  # its own daily quota on Groq
     llm_timeout_seconds: float = 20  # per LLM request
     llm_retries: int = 1  # per provider, before falling back to the next one
     track_poll_seconds: float = 5  # live order tracking: how often the stream re-reads

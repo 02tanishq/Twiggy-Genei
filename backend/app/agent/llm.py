@@ -1,10 +1,13 @@
-"""Genie's chat model: Gemini Flash first, Groq as the fallback, each with its own retries.
+"""Genie's chat model: a chain of free-tier models, tried in order.
 
-Only Genie uses an LLM. The MCP server and the hidden tests never need one, so they keep
-working when every free quota is used up.
+Gemini Flash-Lite, a second Gemini model, then two Groq models: every model has its own free
+quota (Gemini 15 requests a minute; Groq 8,000 tokens a minute and 200,000 a day), so more
+models means more headroom. Only Genie uses an LLM. The MCP server and the hidden tests never
+need one, so they keep working when every free quota is used up.
 """
 
 import logging
+import time
 from collections.abc import Callable
 
 from langchain_core.language_models import BaseChatModel
@@ -18,51 +21,88 @@ log = logging.getLogger("genie.llm")
 # Takes the tool specs to bind (None = no tools) and returns something with `ainvoke`.
 ModelFactory = Callable[[list[dict] | None], Runnable]
 
+# A model whose quota ran out is skipped for a while instead of being retried on every call.
+MINUTE_COOLDOWN = 60
+DAY_COOLDOWN = 15 * 60
+_cooling_until: dict[str, float] = {}
+
 
 class LLMUnavailable(RuntimeError):
     pass
 
 
-def _providers() -> list[BaseChatModel]:
-    models: list[BaseChatModel] = []
+def _cooldown(error: Exception) -> float:
+    """Seconds to skip a model after this error: 0 if it wasn't a quota or rate limit."""
+    text = f"{type(error).__name__} {error}".lower()
+    if "429" not in text and "ratelimit" not in text and "resource_exhausted" not in text:
+        return 0
+    daily = any(k in text for k in ("perday", "per day", "tokens per day", "(tpd)", "(rpd)"))
+    return DAY_COOLDOWN if daily else MINUTE_COOLDOWN
+
+
+class ProviderChain:
+    """Tries each model in order. Unlike LangChain's with_fallbacks, it logs why every model
+    failed and skips one whose quota ran out. Streaming still works: each model picks up the
+    graph's callbacks from the context."""
+
+    def __init__(self, models: list[tuple[str, Runnable]]) -> None:
+        self.models = models
+
+    async def ainvoke(self, messages):
+        failures = []
+        for name, model in self.models:
+            if _cooling_until.get(name, 0) > time.monotonic():
+                failures.append(f"{name}: skipped (quota)")
+                continue
+            try:
+                return await model.ainvoke(messages)
+            except Exception as e:  # any provider error: try the next model
+                if wait := _cooldown(e):
+                    _cooling_until[name] = time.monotonic() + wait
+                failures.append(f"{name}: {type(e).__name__}")
+                log.warning("LLM %s failed (%s): %s", name, type(e).__name__, str(e)[:160])
+        raise LLMUnavailable("; ".join(failures))
+
+
+def _providers() -> list[tuple[str, BaseChatModel]]:
+    models: list[tuple[str, BaseChatModel]] = []
     if settings.gemini_api_key:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
         names = [settings.gemini_model, settings.gemini_fallback_model]
-        for name in dict.fromkeys(n for n in names if n):  # each model has its own free quota
-            models.append(
-                ChatGoogleGenerativeAI(
-                    model=name,
-                    google_api_key=settings.gemini_api_key,
-                    temperature=0.2,
-                    max_retries=settings.llm_retries,
-                    timeout=settings.llm_timeout_seconds,
-                )
+        for name in dict.fromkeys(n for n in names if n):
+            model = ChatGoogleGenerativeAI(
+                model=name,
+                google_api_key=settings.gemini_api_key,
+                temperature=0.2,
+                max_retries=settings.llm_retries,
+                timeout=settings.llm_timeout_seconds,
             )
+            models.append((name, model))
     if settings.groq_api_key:
         from langchain_groq import ChatGroq
 
-        models.append(
-            ChatGroq(
-                model=settings.groq_model,
+        names = [settings.groq_model, settings.groq_fallback_model]
+        for name in dict.fromkeys(n for n in names if n):
+            model = ChatGroq(
+                model=name,
                 api_key=settings.groq_api_key,
                 temperature=0.2,
                 max_retries=settings.llm_retries,
                 timeout=settings.llm_timeout_seconds,
             )
-        )
+            models.append((name, model))
     return models
 
 
-def chat_model(tools: list[dict] | None = None) -> Runnable:
-    """The provider chain. On an error (429, timeout, 5xx) after its retries, the next one runs."""
+def chat_model(tools: list[dict] | None = None) -> ProviderChain:
+    """The provider chain. On an error (quota, timeout, 5xx) after its retries, the next runs."""
     models = _providers()
     if not models:
         raise LLMUnavailable("No LLM key configured: set GEMINI_API_KEY and/or GROQ_API_KEY.")
     if tools:
-        models = [m.bind_tools(tools) for m in models]
-    first, *rest = models
-    return first.with_fallbacks(rest) if rest else first
+        models = [(name, m.bind_tools(tools)) for name, m in models]
+    return ProviderChain(models)
 
 
 def record_usage(message: AIMessage, usage: dict) -> None:
