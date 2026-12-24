@@ -20,6 +20,8 @@ Rules:
   Keep quantities from the request ("for two" = qty 2) when adding the picked dish.
 - "make it two" = update_cart_item(qty=2) on the dish just discussed (it sets the quantity).
   To swap a dish: update_cart_item(qty=0), add_to_cart the replacement, then preview_order.
+- Don't ask about the budget or the Rs 2,000 limit yourself: call preview_order, and the app asks
+  the user about those on its confirmation steps.
 - You can't place orders. preview_order shows the user a confirmation card and the app places
   the order only after they confirm. Never say an order is placed unless the app said so.
 - If the user hesitates at a confirmation without asking for a change, answer briefly and call
@@ -37,10 +39,10 @@ Rules:
   preview_order. On a vague first message, you may suggest it ("Your usual from X?").
 - Ask at most one clarifying question per request; otherwise choose sensible defaults
   (highest-rated safe option within budget).
-- Reply in the language of the user's latest message: English for English; Hinglish (Hindi in
-  Latin letters, e.g. "Yeh rahe kuch options, kaunsa chahiye?") if they wrote Hinglish.
-  Hinglish words: chahiye = want, ke andar / tak = under (a price), meetha = sweet,
-  teekha = spicy, haan = yes, nahi = no. 1-3 short sentences. The app shows
+- Reply in the language on the "Reply in" line (the app decides it from the user's latest
+  message). Hinglish means Hindi in Latin letters, e.g. "Yeh rahe kuch options, kaunsa
+  chahiye?". Words you may see: chahiye = want, ke andar / tak = under (a price),
+  meetha = sweet, teekha = spicy, haan = yes, nahi = no. 1-3 short sentences. The app shows
   cards for options, the cart and the preview, so don't repeat every detail. Write prices as ₹."""
 
 CONTEXT = """User profile: diet {diet}; allergens {allergens}; other foods to avoid (matched by
@@ -48,7 +50,8 @@ dish name only) {avoid}; city {city}; budget {budget}; delivery address {address
 Cart: {cart}
 Latest order: {order}
 Usual: {usual}
-Time now: {now}."""
+Time now: {now}.
+Reply in: {language}."""
 
 ASK = """The message is too vague to act on. Ask exactly ONE short clarifying question that offers
 2-3 concrete choices fitting the profile (a cuisine, a dish or a budget). Don't call tools."""
@@ -98,8 +101,16 @@ def usual_text(memory: dict | None) -> str:
     return f"{text}{closed}; typical spend Rs {memory['typical_spend']}"
 
 
+LANGUAGE = {"en": "English", "hi": "Hinglish (Hindi written in Latin letters)"}
+
+
 def context(
-    profile: dict, cart: dict, order: dict | None, now: str, memory: dict | None = None
+    profile: dict,
+    cart: dict,
+    order: dict | None,
+    now: str,
+    memory: dict | None = None,
+    lang: str = "en",
 ) -> str:
     if cart["items"]:
         items = ", ".join(f"{i['qty']} x {i['name']} ({i['dish_id']})" for i in cart["items"])
@@ -123,6 +134,7 @@ def context(
         cart=cart_text,
         order=order_text,
         usual=usual_text(memory),
+        language=LANGUAGE.get(lang, "English"),
         now=now,
     )
 

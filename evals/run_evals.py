@@ -24,7 +24,7 @@ from checks import run_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "evals" / "results"
-MAX_TURNS = 7
+MAX_TURNS = 8  # the longest flow (#5) needs 7: offer, pick, preview, 2 extra questions, order
 
 # USD per 1M tokens (input, output) on the paid tiers, from public price trackers, Dec 2026.
 # The evals run on the free tiers, so what they actually cost is 0.

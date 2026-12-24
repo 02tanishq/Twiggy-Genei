@@ -58,7 +58,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [busy, setBusy] = useState(false)
   const [input, setInput] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
-  const bottomRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
 
   const loadThreads = () =>
     api<ThreadSummary[]>('/api/chat/threads').then(setThreads).catch(() => {})
@@ -117,11 +117,23 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       .catch(() => {}) // 404: no orders yet
   }, [thread, storageKey])
 
-  // Braces matter: newer Chrome returns a Promise from scrollIntoView, and React would try to
-  // call an effect's return value as its cleanup (that crashed the page on Android).
+  // Scroll only the message list, never the page: scrollIntoView also moved the whole page on
+  // phones (input bar left mid-screen). Braces matter too: an effect must not return a value.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    const list = scrollRef.current
+    if (list) list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' })
   }, [entries])
+
+  // The chat page never scrolls as a whole; if the on-screen keyboard left it shifted, put it back.
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const reset = () => {
+      if (window.scrollY !== 0) window.scrollTo(0, 0)
+    }
+    viewport.addEventListener('resize', reset)
+    return () => viewport.removeEventListener('resize', reset)
+  }, [])
 
   function updateLast(change: (a: Assistant) => Assistant) {
     setEntries((es) => {
@@ -212,7 +224,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
         </nav>
       </aside>
       <div className="flex min-h-0 flex-col">
-        <div className="flex-1 overflow-y-auto px-4 py-6">
+        <div ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain px-4 py-6">
           <div className="mx-auto grid max-w-2xl gap-4">
             {!entries.length && (
               <div className="grid gap-3 py-10 text-center">
@@ -285,7 +297,6 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                 </div>
               ),
             )}
-            <div ref={bottomRef} />
           </div>
         </div>
         <form

@@ -52,18 +52,24 @@ export default function App() {
             variant="ghost"
             size="sm"
             className="lg:hidden"
+            aria-label="New chat"
             onClick={() => {
               setView('chat')
               setThreadKey((k) => k + 1)
             }}
           >
-            <MessageSquarePlus /> New chat
+            <MessageSquarePlus /> <span className="hidden sm:inline">New chat</span>
           </Button>
-          <Button variant="ghost" size="sm" onClick={() => setView(view === 'chat' ? 'profile' : 'chat')}>
-            <UserRound /> {view === 'chat' ? 'Profile' : 'Chat'}
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={view === 'chat' ? 'Profile' : 'Chat'}
+            onClick={() => setView(view === 'chat' ? 'profile' : 'chat')}
+          >
+            <UserRound /> <span className="hidden sm:inline">{view === 'chat' ? 'Profile' : 'Chat'}</span>
           </Button>
-          <Button variant="ghost" size="sm" onClick={logout}>
-            <LogOut /> Log out
+          <Button variant="ghost" size="sm" aria-label="Log out" onClick={logout}>
+            <LogOut /> <span className="hidden sm:inline">Log out</span>
           </Button>
         </div>
       </header>

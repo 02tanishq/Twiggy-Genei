@@ -277,17 +277,18 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
     text = _text(state["messages"][-1])
     ask = intent.should_ask(text, snap["vocab"], has_context)
+    lang = "hi" if intent.is_hinglish(text) else "en"  # decided in code, not by the LLM
     meal, fits = suggestions.meal_now()
     now = f"{datetime.now(IST):%a %H:%M} IST, {meal} time: {fits}"
     return Command(
         goto="ask" if ask else "agent",
         update={
             "context": prompts.context(
-                snap["profile"], snap["cart"], snap["order"], now, snap["memory"]
+                snap["profile"], snap["cart"], snap["order"], now, snap["memory"], lang
             ),
             "budget": snap["profile"]["default_budget"],
             "stated_limit": intent.stated_budget(text) or state.get("stated_limit"),
-            "lang": "hi" if intent.is_hinglish(text) else "en",
+            "lang": lang,
             "pending": None,
             "pending_cancel": None,
         },

@@ -503,3 +503,16 @@ def test_the_apps_own_messages_follow_hinglish(db):
 )
 def test_is_hinglish(text, hinglish):
     assert is_hinglish(text) is hinglish
+
+
+@pytest.mark.parametrize(
+    ("message", "language"),
+    [("something spicy under 300", "English"), ("kuch teekha chahiye 300 ke andar", "Hinglish")],
+)
+def test_reply_language_is_decided_in_code(db, message, language):
+    def check(messages):
+        assert f"Reply in: {language}" in messages[0].content
+        return AIMessage("ok")
+
+    with genie(check) as (chat, _):
+        chat.say(message)
