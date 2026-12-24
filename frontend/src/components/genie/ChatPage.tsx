@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, streamChat } from '@/api'
 import { CartPanel } from '@/components/genie/CartPanel'
 import { OrderHistory, OrderPanel } from '@/components/genie/OrderPanel'
-import { canListen, canSpeak, speak, useMic } from '@/components/genie/voice'
+import { canListen, speak, speechProblem, useMic } from '@/components/genie/voice'
 import { ConfirmCard, OptionCards, OrderCard, ToolTrace, rupees } from '@/components/genie/cards'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -53,7 +53,8 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [threads, setThreads] = useState<ThreadSummary[]>([])
   const [usual, setUsual] = useState<Usual | null>(null)
   const [speakOn, setSpeakOn] = useState(() => localStorage.getItem('twiggy_speak') === '1')
-  const mic = useMic((text) => send(text))
+  const [voiceNote, setVoiceNote] = useState('')
+  const mic = useMic((text) => send(text), setVoiceNote)
   const [busy, setBusy] = useState(false)
   const [input, setInput] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
@@ -299,43 +300,57 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
               onChange={(e) => setInput(e.target.value)}
               disabled={busy}
             />
-            {canListen && (
-              <Button
-                type="button"
-                variant={mic.listening ? 'destructive' : 'outline'}
-                size="icon-lg"
-                className={`size-10 ${mic.listening ? 'animate-pulse' : ''}`}
-                title={mic.listening ? 'Listening… tap to stop' : 'Speak (yes / haan works too)'}
-                aria-label="Speak your message"
-                disabled={busy}
-                onClick={() => (mic.listening ? mic.stop() : mic.start())}
-              >
-                <Mic />
-              </Button>
-            )}
-            {canSpeak && (
-              <Button
-                type="button"
-                variant="outline"
-                size="icon-lg"
-                className="size-10"
-                title={speakOn ? 'Reading replies aloud: tap to stop' : 'Read replies aloud'}
-                aria-label="Read replies aloud"
-                aria-pressed={speakOn}
-                onClick={() => {
-                  const next = !speakOn
-                  setSpeakOn(next)
-                  localStorage.setItem('twiggy_speak', next ? '1' : '0')
-                  if (!next) window.speechSynthesis.cancel()
-                }}
-              >
-                {speakOn ? <Volume2 /> : <VolumeX />}
-              </Button>
-            )}
+            {/* Always shown: where the browser can't do it, a tap says why instead of nothing. */}
+            <Button
+              type="button"
+              variant={mic.listening ? 'destructive' : 'outline'}
+              size="icon-lg"
+              className={`size-10 ${mic.listening ? 'animate-pulse' : ''} ${canListen ? '' : 'opacity-50'}`}
+              title={mic.listening ? 'Listening… tap to stop' : 'Speak (yes / haan works too)'}
+              aria-label="Speak your message"
+              disabled={busy}
+              onClick={() => {
+                setVoiceNote('')
+                if (mic.listening) mic.stop()
+                else mic.start()
+              }}
+            >
+              <Mic />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-lg"
+              className="size-10"
+              title={speakOn ? 'Reading replies aloud: tap to stop' : 'Read replies aloud'}
+              aria-label="Read replies aloud"
+              aria-pressed={speakOn}
+              onClick={async () => {
+                setVoiceNote('')
+                if (speakOn) {
+                  setSpeakOn(false)
+                  localStorage.setItem('twiggy_speak', '0')
+                  window.speechSynthesis?.cancel()
+                  return
+                }
+                const problem = await speechProblem()
+                if (problem) return setVoiceNote(problem)
+                setSpeakOn(true)
+                localStorage.setItem('twiggy_speak', '1')
+                speak('Okay, I will read my replies aloud.')
+              }}
+            >
+              {speakOn ? <Volume2 /> : <VolumeX />}
+            </Button>
             <Button type="submit" size="icon-lg" className="size-10" disabled={busy || !input.trim()}>
               <SendHorizontal />
             </Button>
           </div>
+          {(mic.listening || voiceNote) && (
+            <p className="mx-auto mt-2 max-w-2xl text-xs text-muted-foreground" role="status">
+              {mic.listening ? 'Listening… speak now (Indian English or Hinglish).' : voiceNote}
+            </p>
+          )}
           {cart && cart.items.length > 0 && (
             <p className="mx-auto mt-2 max-w-2xl text-xs text-muted-foreground lg:hidden">
               Cart: {cart.item_count} item(s) · {rupees(cart.subtotal)} · {cart.restaurant_name}
