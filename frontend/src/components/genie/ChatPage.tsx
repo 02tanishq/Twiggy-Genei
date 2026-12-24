@@ -117,7 +117,11 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       .catch(() => {}) // 404: no orders yet
   }, [thread, storageKey])
 
-  useEffect(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), [entries])
+  // Braces matter: newer Chrome returns a Promise from scrollIntoView, and React would try to
+  // call an effect's return value as its cleanup (that crashed the page on Android).
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [entries])
 
   function updateLast(change: (a: Assistant) => Assistant) {
     setEntries((es) => {
