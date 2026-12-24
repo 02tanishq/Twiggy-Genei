@@ -350,9 +350,13 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
               <SendHorizontal />
             </Button>
           </div>
-          {(mic.listening || voiceNote) && (
+          {(mic.listening || mic.asking || voiceNote) && (
             <p className="mx-auto mt-2 max-w-2xl text-xs text-muted-foreground" role="status">
-              {mic.listening ? 'Listening… speak now (Indian English or Hinglish).' : voiceNote}
+              {mic.asking
+                ? 'Allow the microphone when your browser asks…'
+                : mic.listening
+                  ? 'Listening… speak now (Indian English or Hinglish).'
+                  : voiceNote}
             </p>
           )}
           {cart && cart.items.length > 0 && (

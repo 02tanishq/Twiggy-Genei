@@ -13,25 +13,77 @@ export const canSpeak = typeof window !== 'undefined' && 'speechSynthesis' in wi
 const NO_MIC_API =
   "This browser can't do speech input (Firefox has none). Use Chrome or Edge, or Chrome on a phone, or just type."
 
+// In-app browsers (WhatsApp, Instagram, Gmail... on Android they are WebViews) block the mic.
+const IN_APP = /; wv\)|FBAN|FBAV|Instagram|WhatsApp|Line\//.test(navigator.userAgent)
+
+const MIC = {
+  inApp: 'This in-app browser blocks the microphone. Open the page in Chrome (⋮ menu → Open in Chrome).',
+  siteBlocked:
+    'The microphone is blocked for this site, so Chrome will not ask again. Tap the icon left of the address (or ⋮ → Settings → Site settings → Microphone), allow it for this site, then tap the mic again.',
+  denied:
+    'Microphone permission was not given. Allow it when Chrome asks. If Chrome never asks, Chrome itself lacks it: Android Settings → Apps → Chrome → Permissions → Microphone → Allow.',
+  speechService:
+    "The microphone works, but the speech service was refused. On Android, Chrome uses the Google app's speech recognition: Settings → Apps → Google → Permissions → Microphone → Allow, then try again.",
+  none: 'No microphone was found.',
+}
+
 const MIC_ERRORS: Record<string, string> = {
-  'not-allowed': 'The microphone is blocked. Allow it from the icon in the address bar, then tap the mic again.',
+  'not-allowed': MIC.speechService, // the mic itself was already checked, see micProblem()
   'service-not-allowed':
     'This browser blocks its speech service. Use Google Chrome or Edge, or just type.',
   network:
     "The browser couldn't reach its speech service. Chromium and Brave on Linux don't include one: use Google Chrome or Edge.",
   'no-speech': "I didn't hear anything. Tap the mic and speak.",
-  'audio-capture': 'No microphone was found.',
+  'audio-capture': MIC.none,
   aborted: '',
 }
 
+async function permission(): Promise<string> {
+  try {
+    return (await navigator.permissions.query({ name: 'microphone' as PermissionName })).state
+  } catch {
+    return 'unknown' // some browsers can't query the microphone permission
+  }
+}
+
+/** Ask for the microphone explicitly before speech recognition: this is what makes Chrome show
+ * its permission prompt, and it tells us exactly what is blocked when it fails. */
+async function askForMic(): Promise<string> {
+  if (!navigator.mediaDevices?.getUserMedia) return '' // older browsers: recognition asks itself
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream.getTracks().forEach((t) => t.stop()) // free the mic for the speech service
+    return ''
+  } catch (e) {
+    const name = (e as DOMException).name
+    if (name === 'NotAllowedError' || name === 'SecurityError') return MIC.denied
+    if (name === 'NotFoundError') return MIC.none
+    return ''
+  }
+}
+
+type MicState = 'idle' | 'asking' | 'listening'
+
 /** Push to talk: one utterance in Indian English (which also catches romanised Hinglish). */
 export function useMic(onText: (text: string) => void, onProblem: (message: string) => void) {
-  const [listening, setListening] = useState(false)
+  const [state, setState] = useState<MicState>('idle')
   const current = useRef<{ stop: () => void } | null>(null)
 
-  function start() {
+  async function start() {
     if (!Recognition) return onProblem(NO_MIC_API)
-    if (listening) return
+    if (IN_APP) return onProblem(MIC.inApp)
+    if (state !== 'idle') return
+    const status = await permission()
+    if (status === 'denied') return onProblem(MIC.siteBlocked)
+    const askedNow = status !== 'granted'
+    if (askedNow) {
+      setState('asking') // Chrome's prompt is up
+      const problem = await askForMic()
+      if (problem) {
+        setState('idle')
+        return onProblem(problem)
+      }
+    }
     if (canSpeak) window.speechSynthesis.cancel() // don't listen to ourselves
     const rec = new Recognition()
     rec.lang = 'en-IN'
@@ -41,22 +93,32 @@ export function useMic(onText: (text: string) => void, onProblem: (message: stri
       const text = e.results[0]?.[0]?.transcript?.trim()
       if (text) onText(text)
     }
-    rec.onend = () => setListening(false)
+    rec.onend = () => setState('idle')
     rec.onerror = (e: { error: string }) => {
-      setListening(false)
-      const message = MIC_ERRORS[e.error] ?? `Voice input failed (${e.error}).`
+      setState('idle')
+      // Right after the prompt, Chrome may refuse to start without a fresh tap.
+      const message =
+        e.error === 'not-allowed' && askedNow
+          ? 'Microphone allowed. Tap the mic again and speak.'
+          : (MIC_ERRORS[e.error] ?? `Voice input failed (${e.error}).`)
       if (message) onProblem(message)
     }
     current.current = rec
     try {
       rec.start()
-      setListening(true)
+      setState('listening')
     } catch {
-      onProblem('Voice input could not start. Try again in a moment.')
+      setState('idle')
+      onProblem(askedNow ? 'Microphone allowed. Tap the mic again and speak.' : 'Voice input could not start. Try again in a moment.')
     }
   }
 
-  return { listening, start, stop: () => current.current?.stop() }
+  return {
+    listening: state === 'listening',
+    asking: state === 'asking',
+    start,
+    stop: () => current.current?.stop(),
+  }
 }
 
 /** The voices load asynchronously; wait briefly for them the first time. */
