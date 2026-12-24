@@ -6,6 +6,7 @@ error, done. A reply while a confirmation is pending resumes the graph (interrup
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
@@ -55,6 +56,19 @@ class ChatRequest(BaseModel):
     action: Literal["confirm", "cancel"] | None = Field(
         default=None, description="Confirm/Cancel buttons on a pending confirmation"
     )
+    expects: str | None = Field(
+        default=None,
+        max_length=64,
+        description="The id on the card the button belongs to (confirmation_id, or order_id for "
+        "a cancel card). A click from a stale card, e.g. in another tab, is refused.",
+    )
+
+
+def _card_id(pending: dict) -> str | None:
+    """The id a confirmation card's buttons are bound to."""
+    if pending.get("kind") == "cancel_order":
+        return pending["order"]["order_id"]
+    return pending.get("confirmation_id") or (pending.get("preview") or {}).get("confirmation_id")
 
 
 class ThreadSummary(BaseModel):
@@ -102,7 +116,14 @@ async def chat(
         model_factory=request.app.state.model_factory,
     )
     state = await genie.aget_state(config)
-    if state.interrupts:
+    pending = state.interrupts[0].value if state.interrupts else None
+    if body.action and (pending is None or (body.expects and body.expects != _card_id(pending))):
+        # A button from a card that is no longer the one waiting (answered, expired, another tab)
+        stale = "That confirmation is no longer active. Check the latest card, or ask again."
+        yield ServerSentEvent(event="error", data={"message": stale})
+        yield ServerSentEvent(event="done", data={"usage": {}})
+        return
+    if pending is not None:
         graph_input = Command(resume={"text": body.message, "action": body.action})
     elif body.message.strip():
         graph_input = {"messages": [HumanMessage(body.message.strip())]}
@@ -110,6 +131,12 @@ async def chat(
         yield ServerSentEvent(event="error", data={"message": "Type a message first."})
         return
     await asyncio.to_thread(_touch_thread, user_id, body.thread_id, body.message.strip())
+    started = time.perf_counter()
+    first_event_ms = first_token_ms = None
+
+    def since() -> int:
+        return round((time.perf_counter() - started) * 1000)
+
     try:
         # One deadline for the whole message, so slow providers can't keep the user waiting.
         async with asyncio.timeout(settings.chat_deadline_seconds):
@@ -117,12 +144,14 @@ async def chat(
                 graph_input, config, context=ctx, stream_mode=["messages", "custom"]
             ):
                 if mode == "custom":
+                    first_event_ms = first_event_ms or since()
                     yield ServerSentEvent(event=chunk["type"], data=chunk["data"])
                     continue
                 message, _ = chunk
                 if message.name == ACK_QUESTION:  # already shown as a confirm card
                     continue
                 if isinstance(message, AIMessage) and (text := _text(message)):
+                    first_token_ms = first_token_ms or since()
                     yield ServerSentEvent(event="token", data={"text": text})
         for item in (await genie.aget_state(config)).interrupts:
             yield ServerSentEvent(event="confirm", data=item.value)
@@ -132,7 +161,13 @@ async def chat(
     except Exception:
         log.exception("chat turn failed")
         yield ServerSentEvent(event="error", data={"message": "Genie hit an error. Try again."})
-    yield ServerSentEvent(event="done", data={"usage": ctx.usage})
+    timing = {
+        "first_event_ms": first_event_ms,
+        "first_token_ms": first_token_ms,
+        "total_ms": since(),
+    }
+    log.info("chat turn %s", timing | {k: ctx.usage.get(k) for k in ("calls", "llm_ms", "tool_ms")})
+    yield ServerSentEvent(event="done", data={"usage": ctx.usage | timing})
 
 
 @router.get("/chat/history")

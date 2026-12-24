@@ -13,6 +13,8 @@ only ever reach the user as a question: cancel_gate cancels after their yes.
 import asyncio
 import json
 import logging
+import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,6 +28,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from app.agent import intent, prompts
+from app.agent.constraints import RequestConstraints, extract
 from app.agent.llm import LLMUnavailable, ModelFactory, record_usage
 from app.agent.mcp_bridge import HIDDEN_FROM_LLM, ToolResult, call_tool, mcp_session, tool_specs
 from app.db.models import Dish, Restaurant, User
@@ -33,13 +36,13 @@ from app.db.session import SessionLocal
 from app.services import memory, suggestions
 from app.tools import handlers
 from app.tools.errors import TwiggyError
-from app.tools.guardrails import dish_conflicts
+from app.tools.guardrails import diet_allows, dish_conflicts
 
 log = logging.getLogger("genie")
 
 MAX_LLM_CALLS = 8  # per user message: stops runaway tool loops
 HISTORY = 30  # messages sent to the LLM
-CART_TOOLS = {"add_to_cart", "update_cart_item", "clear_cart", "view_cart"}
+CART_TOOLS = {"add_to_cart", "update_cart_item", "replace_cart_item", "clear_cart", "view_cart"}
 IST = ZoneInfo("Asia/Kolkata")
 PICK_FIRST = (
     "The user sees these as cards. Add nothing to the cart until their reply names one (a dish, "
@@ -57,15 +60,18 @@ class GenieContext:
     user_id: str
     model_factory: ModelFactory
     usage: dict = field(default_factory=dict)
+    cache: dict = field(default_factory=dict)  # identical read-only tool calls within one message
 
 
 class GenieState(MessagesState):
     context: str  # profile, cart and latest order, refreshed every turn
     budget: int | None  # the profile budget
-    stated_limit: int | None  # "under 300" in the chat: kept until an order is placed
+    constraints: dict  # RequestConstraints said in the chat, kept until an order is placed
+    profile_rules: dict  # the profile's diet and allergens (the tools enforce those)
     lang: str  # "en" or "hi" (Hinglish): the language of the app's own messages
     pending: dict | None  # the preview waiting for the user's yes
     pending_cancel: dict | None  # the order the LLM asked to cancel, waiting for the user's yes
+    shown: list[dict]  # the option cards just shown (dish_id, restaurant_id), for a click
 
 
 # ---------- helpers ----------
@@ -122,14 +128,76 @@ def _snapshot(user_id: str) -> dict:
         }
 
 
-def _options(user_id: str, dish_ids: list[str]) -> list[dict]:
-    """Option cards for show_options. Unknown, unsafe or closed dishes are dropped in code."""
+def _constraints(state: GenieState) -> RequestConstraints:
+    return RequestConstraints(**(state.get("constraints") or {}))
+
+
+def _absorb(state: GenieState, text: str) -> RequestConstraints:
+    """This message's constraints merged into the chat's ("start over" clears them)."""
+    found, reset = extract(text)
+    return (RequestConstraints() if reset else _constraints(state)).merge(found)
+
+
+def _extra(state: GenieState) -> RequestConstraints:
+    """The chat's constraints minus what the profile already enforces in the tools."""
+    rules = state.get("profile_rules") or {"diet": "nonveg", "allergens": []}
+    return _constraints(state).for_profile(rules["diet"], rules["allergens"])
+
+
+def _chat_conflicts(dish: Dish, extra: RequestConstraints) -> list[str]:
+    """Why a dish breaks a restriction the user stated in this chat (allergens, diet)."""
+    out = [f"{dish.name} contains {a}" for a in dish.allergens if a in extra.allergens]
+    if extra.diet and not diet_allows(extra.diet, dish):
+        out.append(f"{dish.name} is not {extra.diet}")
+    return out
+
+
+def _chat_check(name: str, args: dict, user_id: str, extra: RequestConstraints) -> dict | None:
+    """Graph code enforces the chat's hard restrictions before a cart change or a preview; the
+    MCP tools keep enforcing the profile. Returns an error for the LLM, or None."""
+    if not (extra.allergens or extra.diet):
+        return None
+    with SessionLocal() as db:
+        if name == "preview_order":
+            user = db.get(User, uuid.UUID(user_id))
+            dishes = [d for _, d in handlers._lines(db, handlers._cart(db, user))]
+        else:
+            key = {"replace_cart_item": "new_dish_id"}.get(name, "dish_id")
+            wanted = name in ("add_to_cart", "replace_cart_item") or (
+                name == "update_cart_item" and (args.get("qty") or 0) > 0
+            )
+            dish = db.get(Dish, str(args.get(key, "")).strip().upper()) if wanted else None
+            dishes = [dish] if dish else []
+        conflicts = [c for d in dishes for c in _chat_conflicts(d, extra)]
+    if not conflicts:
+        return None
+    return {
+        "error": "CHAT_RESTRICTION",
+        "message": f"Not allowed by what the user said in this chat: {'; '.join(conflicts)}. "
+        "Nothing was changed. Choose a dish that fits, or ask the user.",
+        "details": {"conflicts": conflicts},
+    }
+
+
+def _heard(state: GenieState, said: list[AnyMessage]) -> dict:
+    """A reply at a card that goes back to Genie ("actually no dairy", "max 250 total") can add
+    constraints and switch the language, like any message."""
+    text = _text(said[-1])
+    return {
+        "constraints": _absorb(state, text).model_dump(),
+        "lang": intent.reply_language(text, state.get("lang", "en")),
+    }
+
+
+def _options(user_id: str, dish_ids: list[str], extra: RequestConstraints) -> list[dict]:
+    """Option cards for show_options. Unknown, unsafe or closed dishes are dropped in code,
+    and so are dishes that break a restriction the user stated in this chat."""
     out = []
     with SessionLocal() as db:
         user = db.get(User, uuid.UUID(user_id))
         for dish_id in dish_ids[:3]:
             dish = db.get(Dish, str(dish_id).strip().upper())
-            if dish is None or dish_conflicts(dish, user):
+            if dish is None or dish_conflicts(dish, user) or _chat_conflicts(dish, extra):
                 continue
             restaurant = db.get(Restaurant, dish.restaurant_id)
             if not restaurant.is_open:
@@ -276,23 +344,71 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     get_stream_writer()({"type": "cart", "data": snap["cart"]})
     has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
     text = _text(state["messages"][-1])
+    found, _ = extract(text)
+    # A stated restriction ("something without dairy", "under 300") is something to act on;
+    # a bare quantity ("make it two" in a new chat) still needs a question.
+    has_context = has_context or found.model_copy(update={"quantity": None}) != RequestConstraints()
     ask = intent.should_ask(text, snap["vocab"], has_context)
     lang = intent.reply_language(text, state.get("lang", "en"))  # in code, not by the LLM
     meal, fits = suggestions.meal_now()
     now = f"{datetime.now(IST):%a %H:%M} IST, {meal} time: {fits}"
+    profile = snap["profile"]
+    constraints = _absorb(state, text)
+    request = constraints.for_profile(profile["diet"], profile["allergens"])
+    get_stream_writer()({"type": "constraints", "data": {"labels": request.labels()}})
+    picked = _picked(text, state.get("shown") or [], snap["cart"])
     return Command(
-        goto="ask" if ask else "agent",
+        goto="pick" if picked else ("ask" if ask else "agent"),
         update={
             "context": prompts.context(
-                snap["profile"], snap["cart"], snap["order"], now, snap["memory"], lang
+                profile, snap["cart"], snap["order"], now, snap["memory"], lang, request.describe()
             ),
-            "budget": snap["profile"]["default_budget"],
-            "stated_limit": intent.stated_budget(text) or state.get("stated_limit"),
+            "budget": profile["default_budget"],
+            "constraints": constraints.model_dump(),
+            "profile_rules": {"diet": profile["diet"], "allergens": profile["allergens"]},
             "lang": lang,
             "pending": None,
             "pending_cancel": None,
+            "shown": [],
         },
     )
+
+
+_CARD_PICK = re.compile(r"\((D\d{4})\)")
+
+
+def _picked(text: str, shown: list[dict], cart: dict) -> str | None:
+    """The dish id when the message is a click on an option card just shown, and adding it
+    can't switch restaurants (a cart from another restaurant goes to the LLM to ask)."""
+    match = _CARD_PICK.search(text)
+    option = next((o for o in shown if match and o["dish_id"] == match.group(1)), None)
+    if option and (not cart["items"] or cart["restaurant_id"] == option["restaurant_id"]):
+        return option["dish_id"]
+    return None
+
+
+async def pick(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
+    """A click on an option card: the app already knows the dish, so graph code makes the calls
+    (add it, then preview) instead of asking the LLM to rediscover it. They run through the
+    tools node like any other call: same MCP guardrails, chat restrictions and confirm gate."""
+    dish_id = _CARD_PICK.search(_text(state["messages"][-1])).group(1)
+    qty = _constraints(state).quantity or 1  # "for two", "10 biryanis" in the request
+    calls = [
+        {"name": "add_to_cart", "args": {"dish_id": dish_id, "qty": qty}, "id": f"pick-{dish_id}"},
+        {"name": "preview_order", "args": {}, "id": f"pick-{dish_id}-preview"},
+    ]
+    return Command(goto="tools", update={"messages": [AIMessage("", tool_calls=calls)]})
+
+
+async def _timed_llm(model, messages: list[AnyMessage], ctx: GenieContext) -> AIMessage:
+    """One LLM call, with its time and provider fallbacks added to the turn's usage."""
+    started = time.perf_counter()
+    try:
+        return await model.ainvoke(messages)
+    finally:
+        usage = ctx.usage
+        usage["llm_ms"] = usage.get("llm_ms", 0) + round((time.perf_counter() - started) * 1000)
+        usage["fallbacks"] = usage.get("fallbacks", 0) + getattr(model, "fallbacks", 0)
 
 
 async def ask(state: GenieState, runtime: Runtime[GenieContext]) -> dict:
@@ -300,7 +416,7 @@ async def ask(state: GenieState, runtime: Runtime[GenieContext]) -> dict:
     system = prompts.SYSTEM.format(context=state["context"]) + "\n\n" + prompts.ASK
     try:
         model = ctx.model_factory(None)
-        message = await model.ainvoke([SystemMessage(system), *_recent(state["messages"])])
+        message = await _timed_llm(model, [SystemMessage(system), *_recent(state["messages"])], ctx)
         record_usage(message, ctx.usage)
     except LLMUnavailable:
         message = AIMessage(prompts.FALLBACK_QUESTION)
@@ -319,7 +435,7 @@ async def agent(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     try:
         specs = await tool_specs(ctx.app, ctx.token)
         model = ctx.model_factory([*specs, prompts.SHOW_OPTIONS])
-        message = await model.ainvoke([SystemMessage(system), *_recent(state["messages"])])
+        message = await _timed_llm(model, [SystemMessage(system), *_recent(state["messages"])], ctx)
     except LLMUnavailable:
         message = AIMessage(prompts.NO_LLM)
     except Exception:
@@ -339,13 +455,15 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     pending = None
     pending_cancel = None
     shown: list[dict] = []
-    limit = state.get("stated_limit")
+    limit = _constraints(state).max_total
+    extra = _extra(state)
     async with mcp_session(ctx.app, ctx.token) as session:
         for call in ai.tool_calls:
             name, args = call["name"], call.get("args") or {}
             write({"type": "tool_call", "data": {"id": call["id"], "name": name, "args": args}})
             if name == "show_options":
-                shown = await asyncio.to_thread(_options, ctx.user_id, args.get("dish_ids") or [])
+                ids = args.get("dish_ids") or []
+                shown = await asyncio.to_thread(_options, ctx.user_id, ids, extra)
                 result = ToolResult(bool(shown), {"options": shown, "next_step": PICK_FIRST})
                 if not shown:
                     result.data = {
@@ -371,8 +489,19 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                     result = ToolResult(True, {"awaiting_user_confirmation": True, **args})
                 else:  # it will fail (not found, or too late) without side effects
                     result = await call_tool(session, name, args)
+            elif blocked := await asyncio.to_thread(_chat_check, name, args, ctx.user_id, extra):
+                result = ToolResult(False, blocked)
             else:
-                result = await call_tool(session, name, args)
+                key = (name, json.dumps(args, sort_keys=True))
+                started = time.perf_counter()
+                if name in ("search_restaurants", "get_menu") and key in ctx.cache:
+                    result = ctx.cache[key]  # the same call earlier in this message
+                else:
+                    result = await call_tool(session, name, args)
+                    if name in ("search_restaurants", "get_menu") and result.ok:
+                        ctx.cache[key] = result
+                elapsed = round((time.perf_counter() - started) * 1000)
+                ctx.usage["tool_ms"] = ctx.usage.get("tool_ms", 0) + elapsed
             summary = _summary(name, result)
             write(
                 {
@@ -390,11 +519,15 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                 write({"type": "cart", "data": result.data})
             if result.ok and name == "preview_order":
                 pending = dict(result.data)
+                warnings = list(pending["warnings"])
                 if limit and pending["total"] > limit:  # shown on the card, asked in the gate
-                    pending["warnings"] = [
-                        *pending["warnings"],
-                        f"₹{pending['total']:,} is above the ₹{limit:,} you asked for.",
-                    ]
+                    warnings.append(f"₹{pending['total']:,} is above the ₹{limit:,} you asked for.")
+                if extra.max_eta and pending["eta_minutes"] > extra.max_eta:
+                    warnings.append(
+                        f"Arrives in about {pending['eta_minutes']} min, later than the "
+                        f"{extra.max_eta} min you asked for."
+                    )
+                pending["warnings"] = warnings
             out.append(_tool_message(call["id"], name, result))
 
     said_something = bool(_text(ai).strip())
@@ -416,7 +549,8 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
         write({"type": "options", "data": {"intro": intro, "options": shown}})
         if not said_something:
             out.append(AIMessage(intro or prompts.text("options", state.get("lang", "en"))))
-        return Command(goto=END, update={"messages": out})
+        cards = [{"dish_id": o["dish_id"], "restaurant_id": o["restaurant_id"]} for o in shown]
+        return Command(goto=END, update={"messages": out, "shown": cards})
     return Command(goto="agent", update={"messages": out})
 
 
@@ -424,7 +558,7 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     """Human in the loop. Code before each interrupt() re-runs on resume, so nothing with side
     effects happens until every answer is in."""
     preview = state["pending"]
-    limit = state.get("stated_limit")
+    limit = _constraints(state).max_total
     lang = state.get("lang", "en")
     said: list[AnyMessage] = []
 
@@ -438,7 +572,13 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
             break
         question = prompts.ack_question(ack, preview["total"], state.get("budget"), limit, lang)
         said.append(AIMessage(question, name=ACK_QUESTION))  # history only; the card showed it
-        kind = _ask({"kind": "ack", "ack": ack, "question": question}, said, True, lang=lang)
+        payload = {
+            "kind": "ack",
+            "ack": ack,
+            "question": question,
+            "confirmation_id": preview["confirmation_id"],  # binds the card's buttons to it
+        }
+        kind = _ask(payload, said, True, lang=lang)
         if ack != prompts.OVER_LIMIT:
             acks.append(ack)
 
@@ -446,7 +586,9 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
         said.append(AIMessage(prompts.text("not_placed", lang)))
         return Command(goto=END, update={"messages": said, "pending": None})
     if kind == "other":  # an edit, a question or a hesitant reply: back to the agent
-        return Command(goto="agent", update={"messages": said, "pending": None})
+        return Command(
+            goto="agent", update={"messages": said, "pending": None, **_heard(state, said)}
+        )
 
     ctx = runtime.context
     args = {"confirmation_id": preview["confirmation_id"], "acks": acks}
@@ -459,7 +601,7 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     if result.ok:
         write({"type": "order", "data": result.data})
         said.append(AIMessage(prompts.placed_message(result.data, lang)))
-        update["stated_limit"] = None  # that request is done
+        update["constraints"] = {}  # that request is done: its constraints too
     else:
         said.append(AIMessage(prompts.failed_message(result.data, lang)))
     return Command(goto=END, update=update)
@@ -477,7 +619,8 @@ async def cancel_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
         said.append(AIMessage(prompts.text("kept", lang)))
         return Command(goto=END, update={"messages": said, "pending_cancel": None})
     if kind == "other":
-        return Command(goto="agent", update={"messages": said, "pending_cancel": None})
+        update = {"messages": said, "pending_cancel": None, **_heard(state, said)}
+        return Command(goto="agent", update=update)
     result = await _app_call(runtime.context, "cancel_order", {"order_id": order["order_id"]})
     said.append(AIMessage(prompts.cancelled_message(result.data, lang)))
     return Command(goto=END, update={"messages": said, "pending_cancel": None})
@@ -485,7 +628,8 @@ async def cancel_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
 
 def build_graph(checkpointer):
     graph = StateGraph(GenieState, context_schema=GenieContext)
-    graph.add_node("load_context", load_context, destinations=("ask", "agent"))
+    graph.add_node("load_context", load_context, destinations=("ask", "agent", "pick"))
+    graph.add_node("pick", pick, destinations=("tools",))
     graph.add_node("ask", ask)
     graph.add_node("agent", agent, destinations=("tools", END))
     graph.add_node("tools", tools, destinations=("agent", "confirm_gate", "cancel_gate", END))

@@ -131,3 +131,25 @@ def test_meal_follows_the_clock_in_india(hour, meal):
     from app.services.suggestions import meal_now
 
     assert meal_now(datetime(2026, 12, 24, hour, 30, tzinfo=ZoneInfo("Asia/Kolkata")))[0] == meal
+
+
+def test_usual_is_most_frequent_and_last_order_is_most_recent(app_client, db):
+    dosa = find_dish(db, where=lambda d: d.veg_type == "veg" and not d.allergens)
+    biryani = find_dish(
+        db, where=lambda d: d.veg_type == "veg" and not d.allergens and d.id != dosa.id
+    )
+    token, user_id = new_user(app_client)
+    order(db, user_id, dosa.id)  # Monday
+    order(db, user_id, dosa.id)  # Tuesday
+    order(db, user_id, biryani.id, qty=2)  # Wednesday
+    memory = app_client.get("/api/memory", headers=auth(token)).json()["usual"]
+    assert memory["kind"] == "usual" and memory["dish_id"] == dosa.id  # "my usual"
+    assert [(i["dish_id"], i["qty"]) for i in memory["last_order"]["items"]] == [(biryani.id, 2)]
+
+
+def test_memory_is_private(app_client, db):
+    dish = find_dish(db, where=lambda d: d.veg_type == "veg" and not d.allergens)
+    _, user_id = new_user(app_client)
+    order(db, user_id, dish.id)
+    stranger, _ = new_user(app_client)
+    assert app_client.get("/api/memory", headers=auth(stranger)).json() == {"usual": None}

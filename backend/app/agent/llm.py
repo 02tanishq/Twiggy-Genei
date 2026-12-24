@@ -7,6 +7,7 @@ need one, so they keep working when every free quota is used up.
 """
 
 import logging
+import re
 import time
 from collections.abc import Callable
 
@@ -47,12 +48,15 @@ class ProviderChain:
 
     def __init__(self, models: list[tuple[str, Runnable]]) -> None:
         self.models = models
+        self.fallbacks = 0  # how many models failed or were skipped before one answered
 
     async def ainvoke(self, messages):
         failures = []
+        self.fallbacks = 0
         for name, model in self.models:
             if _cooling_until.get(name, 0) > time.monotonic():
                 failures.append(f"{name}: skipped (quota)")
+                self.fallbacks += 1
                 continue
             try:
                 return await model.ainvoke(messages)
@@ -60,7 +64,9 @@ class ProviderChain:
                 if wait := _cooldown(e):
                     _cooling_until[name] = time.monotonic() + wait
                 failures.append(f"{name}: {type(e).__name__}")
-                log.warning("LLM %s failed (%s): %s", name, type(e).__name__, str(e)[:160])
+                self.fallbacks += 1
+                detail = re.sub(r"org_[A-Za-z0-9]+", "org_…", str(e))[:160]  # no account ids
+                log.warning("LLM %s failed (%s): %s", name, type(e).__name__, detail)
         raise LLMUnavailable("; ".join(failures))
 
 
@@ -115,6 +121,11 @@ def record_usage(message: AIMessage, usage: dict) -> None:
     usage["input_tokens"] = usage.get("input_tokens", 0) + counts.get("input_tokens", 0)
     usage["output_tokens"] = usage.get("output_tokens", 0) + counts.get("output_tokens", 0)
     usage["model"] = model
+    # per model, so cost can be attributed to the model that actually generated the tokens
+    mine = usage.setdefault("by_model", {}).setdefault(model, {"calls": 0, "input": 0, "output": 0})
+    mine["calls"] += 1
+    mine["input"] += counts.get("input_tokens", 0)
+    mine["output"] += counts.get("output_tokens", 0)
     log.info(
         "llm call model=%s in=%s out=%s",
         model,

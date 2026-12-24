@@ -139,3 +139,13 @@ def test_users_are_isolated(client, signup):
     assert me_a["id"] == a["id"] and me_b["id"] == b["id"]
     assert me_a["allergens"] == ["peanut", "soy"]
     assert me_b["allergens"] == [] and me_b["diet"] == "nonveg"
+
+
+def test_production_refuses_the_development_jwt_secret(monkeypatch):
+    from app.config import DEV_JWT_SECRET, settings
+    from app.main import create_app
+
+    monkeypatch.setattr(settings, "database_url", "postgresql://user:pw@db.example/app")
+    monkeypatch.setattr(settings, "jwt_secret", DEV_JWT_SECRET)
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):
+        create_app()

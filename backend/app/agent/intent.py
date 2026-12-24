@@ -84,6 +84,9 @@ FILLER = {
 }  # fmt: skip
 
 
+_NOT_CONSENT = re.compile(r"[0-9?₹]")
+
+
 def classify_reply(text: str, strict: bool = False) -> str:
     """'yes', 'soft', 'no' or 'other' for a reply to a confirmation.
 
@@ -91,6 +94,10 @@ def classify_reply(text: str, strict: bool = False) -> str:
     for the extra question above Rs 2,000) is asked again rather than taken as a yes. "yes but
     make it 2" and "hmm ok maybe" are 'other' and go back to Genie.
     """
+    # A number, a question or a price is never consent: "yes 2" and "order 3" are edits, and
+    # "order?" or "what's the total?" are questions. They go back to Genie.
+    if _NOT_CONSENT.search(text):
+        return "other"
     words = _words(text)
     if not words:
         return "other"
@@ -108,6 +115,8 @@ KEEP = {"no", "nope", "nah", "dont", "keep", "not", "nahi", "nahin", "mat", "sto
 
 def classify_cancel_reply(text: str) -> str:
     """Reply to "Cancel this order?": here "cancel" means yes. Anything unclear is 'other'."""
+    if _NOT_CONSENT.search(text):  # "cancel?" or "cancel 2" is not a yes
+        return "other"
     words = _words(text)
     if set(words) & KEEP:
         return "no" if all(w in KEEP | FILLER | {"order", "keep"} for w in words) else "other"

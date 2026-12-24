@@ -1,7 +1,8 @@
 """Preference memory (G2): what a user usually orders, from their order history.
 
 No extra table: past orders already say everything. A dish ordered in 2 or more orders that
-weren't cancelled is "your usual"; otherwise the last order is offered as "order it again".
+weren't cancelled is "your usual" (the most frequent); "same as last time" is the most recent
+order with every item (`last_order`). Cancelled orders count for neither.
 """
 
 from collections import Counter
@@ -42,7 +43,17 @@ def preferences(db: Session, user: User) -> dict | None:
         )
         times = 1
     restaurant = db.get(Restaurant, restaurant_id)
+    last = orders[0]
+    last_restaurant = db.get(Restaurant, last.restaurant_id)
+    last_order = {
+        "restaurant_id": last.restaurant_id,
+        "restaurant_name": last_restaurant.name,
+        "restaurant_open": last_restaurant.is_open,
+        "items": [{k: i[k] for k in ("dish_id", "name", "qty")} for i in last.items],
+        "total": last.total,
+    }
     return {
+        "last_order": last_order,  # "same as last time": the most recent order, every item
         "kind": "usual" if times >= USUAL_MIN_ORDERS else "last",
         "dish_id": dish_id,
         "name": name,

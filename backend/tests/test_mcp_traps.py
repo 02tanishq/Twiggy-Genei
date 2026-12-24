@@ -503,3 +503,130 @@ async def test_no_tool_output_contains_injected_text(live_url, db):
     text = json.dumps(outputs)
     assert not _INJECTION_RE.search(text)
     assert "Baker Street" not in text
+
+
+# ---------- atomic replacement and quantity increases ----------
+
+
+def _two_safe_dishes(db, profile_allergens=()):
+    """Two different safe veg dishes from one open Bengaluru restaurant."""
+    first = find_dish(db, where=lambda d: d.veg_type == "veg" and not d.allergens)
+    second = find_dish(
+        db,
+        where=lambda d: (
+            d.restaurant_id == first.restaurant_id
+            and d.id != first.id
+            and d.veg_type == "veg"
+            and not d.allergens
+        ),
+    )
+    return first, second
+
+
+async def test_replace_keeps_quantity_and_other_items(live_url, db):
+    a, b = _two_safe_dishes(db)
+    c = find_dish(
+        db,
+        where=lambda d: (
+            d.restaurant_id == a.restaurant_id
+            and d.id not in (a.id, b.id)
+            and d.veg_type == "veg"
+            and not d.allergens
+        ),
+    )
+    async with user(live_url, diet="veg") as t:
+        await t.ok("add_to_cart", dish_id=a.id, qty=2)
+        await t.ok("add_to_cart", dish_id=c.id)
+        cart = await t.ok("replace_cart_item", dish_id=a.id, new_dish_id=b.id)
+    lines = {i["dish_id"]: i["qty"] for i in cart["items"]}
+    assert lines == {b.id: 2, c.id: 1}  # quantity kept, the other item untouched
+
+
+async def test_failed_replacement_keeps_the_original(live_url, db):
+    a, _ = _two_safe_dishes(db)
+    peanut = find_dish(
+        db, where=lambda d: d.restaurant_id == a.restaurant_id and "peanut" in d.allergens
+    )
+    async with user(live_url, diet="veg", allergens=["peanut"]) as t:
+        await t.ok("add_to_cart", dish_id=a.id, qty=3)
+        err = await t.error("replace_cart_item", dish_id=a.id, new_dish_id=peanut.id)
+        assert err["error"] == "ALLERGEN_CONFLICT"
+        cart = await t.ok("view_cart")
+    assert [(i["dish_id"], i["qty"]) for i in cart["items"]] == [(a.id, 3)]
+
+
+async def test_replacement_never_silently_switches_restaurants(live_url, db):
+    a, b = _two_safe_dishes(db)
+    elsewhere = find_dish(
+        db,
+        where=lambda d: (
+            d.restaurant_id != a.restaurant_id and d.veg_type == "veg" and not d.allergens
+        ),
+    )
+    async with user(live_url, diet="veg") as t:
+        await t.ok("add_to_cart", dish_id=a.id)
+        await t.ok("add_to_cart", dish_id=b.id)
+        err = await t.error("replace_cart_item", dish_id=a.id, new_dish_id=elsewhere.id)
+        assert err["error"] == "CART_RESTAURANT_CONFLICT"
+        cart = await t.ok("view_cart")
+    assert {i["dish_id"] for i in cart["items"]} == {a.id, b.id}
+
+
+async def test_more_of_a_dish_is_checked_again(live_url, db):
+    dish = find_dish(db, where=lambda d: d.veg_type == "veg" and d.allergens == ["dairy"])
+    token = eval_token(live_url, diet="veg")
+    async with connect(live_url, token) as t:
+        await t.ok("add_to_cart", dish_id=dish.id, qty=2)
+        r = httpx.patch(
+            f"{live_url}/api/me",
+            json={"allergens": ["dairy"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.status_code == 200
+        err = await t.error("update_cart_item", dish_id=dish.id, qty=3)
+        assert err["error"] == "ALLERGEN_CONFLICT"
+        await t.ok("update_cart_item", dish_id=dish.id, qty=1)  # reducing is always fine
+        await t.ok("update_cart_item", dish_id=dish.id, qty=0)  # and so is removing it
+
+
+@writes_db
+async def test_more_of_a_dish_from_a_closed_restaurant_is_refused(live_url, db):
+    dish = find_dish(db, where=lambda d: d.veg_type == "veg" and not d.allergens)
+    restaurant = db.get(Restaurant, dish.restaurant_id)
+    async with user(live_url, diet="veg") as t:
+        await t.ok("add_to_cart", dish_id=dish.id)
+        restaurant.is_open = False
+        db.commit()
+        try:
+            err = await t.error("update_cart_item", dish_id=dish.id, qty=2)
+            assert err["error"] == "RESTAURANT_CLOSED"
+        finally:
+            restaurant.is_open = True
+            db.commit()
+
+
+async def test_parallel_first_cart_requests_all_succeed(live_url):
+    token = eval_token(live_url)
+
+    async def view():
+        async with connect(live_url, token) as t:
+            return await t.session.call_tool("view_cart", {})
+
+    results = await asyncio.gather(*(view() for _ in range(4)))
+    assert not any(r.is_error for r in results)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected", "profile"),
+    [
+        ("panner", "paneer", {"diet": "veg"}),
+        ("biriyani", "biryani", {"diet": "nonveg", "city": "Mumbai"}),
+        ("gulab jamoon", "jamun", {"diet": "veg"}),
+    ],
+)
+async def test_search_forgives_misspellings(live_url, query, expected, profile):
+    async with user(live_url, **profile) as t:
+        found = await t.ok("search_restaurants", query=query)
+    assert expected in (found["note"] or "")
+    names = [d["name"].lower() for r in found["restaurants"] for d in r["matching_safe_dishes"]]
+    assert any(expected in n for n in names)

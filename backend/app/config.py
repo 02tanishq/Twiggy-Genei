@@ -5,11 +5,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
 
+DEV_JWT_SECRET = "dev-only-secret-change-me-in-production-0000"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT_DIR / ".env", extra="ignore")
 
     database_url: str = f"sqlite:///{ROOT_DIR / 'twiggy.db'}"
-    jwt_secret: str = "dev-only-secret-change-me-in-production-0000"
+    jwt_secret: str = DEV_JWT_SECRET  # create_app refuses to run this on Postgres
     jwt_expire_minutes: int = 60 * 24 * 7  # 7 days
     data_dir: Path = ROOT_DIR / "data"
 

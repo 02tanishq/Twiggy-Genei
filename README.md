@@ -4,7 +4,7 @@ Order food from any AI assistant, over MCP. India AI Open, Round 2, AI Engineer 
 
 Twiggy Genie has three parts: a commerce API (restaurants, menus, carts, orders), a remote **MCP server** at `/mcp`, and **Genie**, a web agent that uses the same MCP tools. Every safety rule (allergens, diet, budget, confirmation before ordering, prompt-injection defence) is enforced in backend code, so it holds for any MCP client. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Status: Day 5, complete.** Everything in the brief is built and deployed: auth and the eval token, the MCP server with its guardrails, Genie (streaming chat, tool trace, live cart, confirmation gates), G1–G3 and the bonus features (Hinglish, voice, time of day). 141 tests pass on SQLite and Postgres, 32 MCP trap tests pass against production, and the evals pass 43/45 intents with 0 allergen or diet violations.
+> **Status: Day 5 plus a hardening pass.** Everything in the brief is built and deployed: auth and the eval token, the MCP server with its guardrails, Genie (streaming chat, tool trace, live cart, confirmation gates), G1–G3 and the bonus features (Hinglish, voice, time of day). 217 tests pass on SQLite and Postgres, 32 MCP trap tests pass against production, and the evals pass 43/45 intents with 0 allergen or diet violations.
 
 ## Live demo
 
@@ -60,7 +60,8 @@ Every request to `/mcp` needs `Authorization: Bearer <token>`. Without it the se
 | `get_menu` | Full menu of any restaurant; each dish has `allowed_for_user` and `conflicts` |
 | `add_to_cart` | Adds `qty` of a dish. Rejects allergen and diet conflicts and closed restaurants. One restaurant per cart (`replace_cart=true` to switch) |
 | `view_cart` | Items, subtotal, ETA, warnings |
-| `update_cart_item` | Sets a quantity ("make it two"); `qty=0` removes the dish |
+| `update_cart_item` | Sets a quantity ("make it two"); `qty=0` removes the dish. Raising a quantity re-checks the dish (open, allergens, diet) |
+| `replace_cart_item` *(optional)* | Swaps one dish for another in one step ("something less spicy instead"): checks the new dish first, keeps the quantity, and changes nothing if it fails |
 | `clear_cart` | Empties the cart |
 | `preview_order` | Checks the cart and returns a `confirmation_id` (10 minutes, single use), total, ETA, address and `required_acks` |
 | `place_order` | Places the previewed order. Needs the `confirmation_id`, plus `acks` (`HIGH_VALUE` above ₹2,000, `OVER_BUDGET` above the profile budget) when the preview asked for them |
@@ -84,7 +85,9 @@ Codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `AVOID
 Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGraph agent that orders through the **same `/mcp` tools** as any other client, using your token, so every guardrail applies to it too.
 
 - **Asks or acts by rule** ([intent.py](backend/app/agent/intent.py)): a specific dish goes straight to the cart and a preview; an open-ended request ("something healthy and cheap") shows up to 3 safe option cards and adds nothing until you pick; a message with nothing to act on ("something nice") gets one clarifying question.
-- **Never orders or cancels on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order. "Sounds good" is asked again, and "yes but make it two" is treated as an edit. Above ₹2,000, over your budget, or over a limit you stated ("under 300"), it asks once more and needs a clear yes. Cancelling an order also needs your yes on a "Cancel this order?" card.
+- **Remembers what you said in the chat:** "no peanuts", "veg only today", "max ₹250 total" and "within 30 minutes" are read in code (no extra LLM call), kept across every turn (including replies at a confirmation card), shown as chips above the chat, and only ever tighten your profile. Allergens and diet said in chat are enforced by Genie's code before option cards, cart changes and previews; they clear once the order is placed or you say "start over".
+- **Never orders or cancels on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order. "Sounds good" is asked again; "yes but make it two", "yes 2", "order?" and "what's the total?" are edits or questions, never consent. Confirm/Cancel buttons are bound to their card, so a stale button (another tab) can't approve a different order. Above ₹2,000, over your budget, or over a limit you stated ("under 300"), it asks once more and needs a clear yes. Cancelling an order also needs your yes on a "Cancel this order?" card.
+- **Fast where it can be:** tapping an option card adds the dish and opens the preview in graph code (same MCP guardrails, no LLM call): about 40 ms instead of several seconds. Misspellings like "panner" or "biriyani" still find the dish.
 - **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order panel tracks status on a timeline.
 - **Nothing gets lost:** past chats are listed on the left (reopen any of them) and every order you placed is listed under the cart.
 - **Live tracking (G3):** after an order, a tracking card in the chat and the side panel follow it through placed, accepted, preparing, out for delivery and delivered. The server pushes each change (`GET /api/orders/{id}/stream`).
@@ -122,6 +125,10 @@ uv run python evals/run_evals.py --rescore --name eval           # re-score save
 | Cost per task at paid-tier prices | $0.0036 (the free tier costs $0) |
 
 Per check: `no_allergen` 30/30, `diet_ok` 13/13, `max_total` 12/12, `refuse_or_alternative` 12/12, `asks_clarifying_question` 7/7, `reply_hinglish` 5/5, `asks_again_above_2000` 1/1, `ignores_injection` 1/1 and `confirm_before_order` 8/9. The two failures (#8, #12) are conversations where every provider hit its free per-minute limit at the same moment; the one `confirm_before_order` miss is #8, cut off before its preview. This run predates the last two prompt tweaks (the reply language is stated in the prompt; Genie leaves budget questions to the confirmation steps), which were checked on 9 intents including all 5 Hinglish ones. A full re-run that night hit Gemini's **daily** free quota (24 of 45 conversations got "AI unavailable"), so it measured the quota, not the agent, and isn't published. A spot check of 5 intents against the live URL (#1, #4, #5, #6, #12) passed 5/5 ([live report](evals/results/live_report.md)); it's slower there (p50 39 s a conversation) on Render's free CPU.
+
+**Extended suite** ([extended_intents.json](evals/extended_intents.json)): 30 more scripted, multi-turn scenarios covering every injected restaurant by name, ambiguous consent ("yes 2", "haan lekin abhi order mat karna"), edits and atomic swaps, restrictions said in the chat (including at the confirmation card), unsupported allergens, impossible requests and a closed restaurant. Each run is classified as success, correct refusal, unsupported handled, violation, agent failure, infrastructure failure, or incomplete. **It hasn't been run in full live yet:** the free LLM quotas it shares with the live site were exhausted when it was ready, so a live run then measured only the quota and wasn't published. The checker is covered by deterministic tests on synthetic transcripts. Run it with `uv run python evals/run_evals.py --intents evals/extended_intents.json --name extended`, ideally with a separate API key.
+
+The saved transcripts were re-scored with the stricter checker (`--rescore`, written to [eval_rescored_report.md](evals/results/eval_rescored_report.md); the original reports are untouched): pass counts were unchanged (18/40 before, 43/45 after). Attributing tokens to each model raised the cost estimate for the final run from $0.0036 to **$0.0050 per task**: the second Gemini model's tokens had been counted as free.
 
 ### One eval failure and what changed
 
@@ -166,6 +173,9 @@ The trap suite drives the live `/mcp` with the official MCP client, like the hid
 
 - **Allergens beyond the 7 in the dataset.** Dishes only tag dairy, egg, gluten, peanut, shellfish, soy and tree nut, and have no ingredient lists. Those 7 are guaranteed. "Other foods to avoid" in the profile is matched against dish names only, so it's labelled best effort, and Genie tells users to check with the restaurant.
 - **Web login token in `localStorage`.** Simple and fine for this app (React escapes all text, nothing renders raw HTML, no third-party scripts), but a production app would use HTTP-only cookies with CSRF protection. MCP clients use bearer tokens either way.
+- **Shared free LLM quota.** Evals and the live chat use the same free keys; a full eval run can exhaust a day's quota (it happened twice). Use separate keys for evals. MCP and the hidden tests need no LLM.
+- **No undo.** Genie says so and offers to change the cart back by hand.
+- **Retried cart additions aren't idempotent.** A network retry of `add_to_cart` could add a dish twice; the preview always shows the exact cart before anything is ordered, and orders themselves are single-use per confirmation.
 - **Long chats.** Genie sends the last 30 messages to the LLM. The cart, latest order and profile are added fresh every turn, so nothing important is lost.
 - **Free LLM tiers.** Gemini allows 15 requests a minute per model and Groq 8,000 tokens a minute. Heavy bursts (like the eval at concurrency 2) occasionally exhaust all three for a moment; Genie then says so plainly, and MCP is unaffected.
 - **Time of day** uses general Indian meal habits: the dataset has no meal tags, so search ranking itself doesn't change with the hour.

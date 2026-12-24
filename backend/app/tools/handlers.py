@@ -11,9 +11,10 @@ import re
 import uuid
 from collections import defaultdict
 from datetime import timedelta
-from difflib import SequenceMatcher
+from difflib import SequenceMatcher, get_close_matches
 
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -132,6 +133,37 @@ def _tokens(query: str | None) -> list[str]:
     return out
 
 
+_menu_words: list[str] | None = None
+SPELLINGS = {"jamoon": "jamun", "jamon": "jamun", "rasmalaai": "rasmalai", "biriani": "biryani"}
+
+
+def _spell(db: Session, tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Snap misspelt query words to the closest word on the menu ("panner" -> "paneer",
+    "biriyani" -> "biryani"). Words already found in a dish, restaurant or cuisine name are
+    kept as they are; a correction needs 0.8 similarity, so unrelated words stay untouched."""
+    global _menu_words
+    if _menu_words is None:
+        names = [*db.scalars(select(Dish.name)), *db.scalars(select(Restaurant.name))]
+        names += list(db.scalars(select(Restaurant.cuisine)))
+        _menu_words = sorted(
+            {w for n in names for w in re.findall(r"[a-z]+", n.lower()) if len(w) > 2}
+        )
+    fixed, notes = [], []
+    for token in tokens:
+        if token in SPELLINGS:  # common Indian spellings too far from the menu's for fuzziness
+            fixed.append(SPELLINGS[token])
+            notes.append(f"{SPELLINGS[token]} (searched: {token})")
+            continue
+        if any(token in word for word in _menu_words):
+            fixed.append(token)
+            continue
+        match = get_close_matches(token, _menu_words, n=1, cutoff=0.8)
+        fixed.append(match[0] if match else token)
+        if match:
+            notes.append(f"{match[0]} (searched: {token})")
+    return fixed, notes
+
+
 def _hits(tokens: list[str], text: str) -> int:
     text = text.lower()
     return sum(t in text for t in tokens)
@@ -245,9 +277,9 @@ def search_restaurants(
         ranked.sort(key=lambda x: (-x[0], -x[1].rating, x[1].eta_minutes))
         return ranked
 
-    tokens = _tokens(query)
+    tokens, spelt = _spell(db, _tokens(query))
     ranked = rank(tokens)
-    notes = []
+    notes = [f"Showing matches for {', '.join(spelt)}."] if spelt else []
     if tokens:
         named = [r for r in in_city if q in r.name.lower()]
         if named and open_only and not any(r.is_open for r in named):
@@ -332,7 +364,11 @@ def _cart(db: Session, user: User, lock: bool = False) -> Cart:
     if cart is None:
         cart = Cart(user_id=user.id)
         db.add(cart)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError:  # a parallel request created this user's first cart just now
+            db.rollback()
+            cart = db.scalar(stmt.with_for_update() if lock else stmt)
     return cart
 
 
@@ -477,7 +513,64 @@ def update_cart_item(db: Session, user: User, dish_id: str, qty: int) -> CartVie
         if not _lines(db, cart):
             cart.restaurant_id = None
     else:
+        if qty > item.qty:  # more of it: check it again (removing or reducing is always fine)
+            dish = db.get(Dish, item.dish_id)
+            assert_open(db.get(Restaurant, dish.restaurant_id))
+            if dish_conflicts(dish, user):
+                assert_dish_safe(dish, user, _safe_alternatives(db, dish, user))
         item.qty = qty
+    cart.updated_at = utcnow()
+    db.commit()
+    return _cart_view(db, user, cart)
+
+
+def replace_cart_item(
+    db: Session, user: User, dish_id: str, new_dish_id: str, qty: int | None = None
+) -> CartView:
+    """Swap one cart dish for another. Everything is checked first and the swap is one
+    transaction, so the original stays in the cart if the replacement can't be added."""
+    cart = _cart(db, user)
+    old = db.get(CartItem, (cart.id, dish_id.strip().upper()))
+    if old is None:
+        raise TwiggyError(
+            "NOT_FOUND",
+            f"{dish_id} is not in the cart, so there is nothing to replace.",
+            {"dish_id": dish_id},
+        )
+    new = _dish(db, new_dish_id)
+    restaurant = db.get(Restaurant, new.restaurant_id)
+    assert_open(restaurant)
+    if dish_conflicts(new, user):
+        assert_dish_safe(new, user, _safe_alternatives(db, new, user))
+    others = [i for i, _ in _lines(db, cart) if i.dish_id not in (old.dish_id, new.id)]
+    if new.restaurant_id != cart.restaurant_id and others:
+        current = db.get(Restaurant, cart.restaurant_id)
+        raise TwiggyError(
+            "CART_RESTAURANT_CONFLICT",
+            f"{new.name} is from {restaurant.name}, but the cart also has other items from "
+            f"{current.name}. Nothing was changed. Pick a replacement from {current.name}, or "
+            "ask the user before starting a new cart.",
+            {"cart_restaurant_id": current.id, "dish_restaurant_id": restaurant.id},
+        )
+    new_qty = qty or old.qty
+    existing = db.get(CartItem, (cart.id, new.id)) if new.id != old.dish_id else None
+    total = new_qty + (existing.qty if existing else 0)
+    if total > MAX_QTY:
+        raise TwiggyError(
+            "QUANTITY_LIMIT",
+            f"At most {MAX_QTY} of one dish per order (the cart would have {total}).",
+            {"dish_id": new.id, "max_qty": MAX_QTY},
+        )
+    # All checks passed: swap in one transaction.
+    if new.id == old.dish_id:
+        old.qty = new_qty
+    else:
+        db.delete(old)
+        if existing:
+            existing.qty = total
+        else:
+            db.add(CartItem(cart_id=cart.id, dish_id=new.id, qty=new_qty))
+    cart.restaurant_id = new.restaurant_id
     cart.updated_at = utcnow()
     db.commit()
     return _cart_view(db, user, cart)

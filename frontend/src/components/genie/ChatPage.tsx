@@ -39,6 +39,14 @@ function examplesNow(): string[] {
   return [meal, 'Something spicy under ₹300 that arrives in 30 minutes', 'kuch meetha chahiye 200 tak', "Where's my order?"]
 }
 
+/** The id a card's buttons are bound to: the server refuses a click from a stale card. */
+function cardId(p?: Pending): string | undefined {
+  if (!p) return undefined
+  if (p.kind === 'cancel_order') return p.order.order_id
+  if (p.kind === 'ack') return p.confirmation_id
+  return p.preview.confirmation_id
+}
+
 const newThread = () => crypto.randomUUID().replaceAll('-', '').slice(0, 16)
 
 export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) {
@@ -52,6 +60,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [orders, setOrders] = useState<Tracking[]>([])
   const [threads, setThreads] = useState<ThreadSummary[]>([])
   const [usual, setUsual] = useState<Usual | null>(null)
+  const [request, setRequest] = useState<string[]>([]) // constraints said in this chat
   const [speakOn, setSpeakOn] = useState(() => localStorage.getItem('twiggy_speak') === '1')
   const [voiceNote, setVoiceNote] = useState('')
   const mic = useMic((text) => send(text), setVoiceNote)
@@ -68,6 +77,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
     setThread(newThread())
     setEntries([])
     setPending(null)
+    setRequest([])
   }
 
   function openThread(id: string) {
@@ -143,7 +153,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
     })
   }
 
-  async function send(text: string, action?: 'confirm' | 'cancel', shown?: string) {
+  async function send(text: string, action?: 'confirm' | 'cancel', shown?: string, expects?: string) {
     if (busy || (!text.trim() && !action)) return
     setBusy(true)
     setPending(null)
@@ -155,7 +165,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
     ])
     let spoken = '' // what the speaker reads out: the reply, then any question on a card
     try {
-      await streamChat({ message: text, thread_id: thread, action }, (event, data) => {
+      await streamChat({ message: text, thread_id: thread, action, expects }, (event, data) => {
         if (event === 'token') spoken += data.text
         if (event === 'confirm' && data.question) spoken += ` ${data.question}`
         if (event === 'token') updateLast((a) => ({ ...a, text: a.text + data.text }))
@@ -181,9 +191,20 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
           setOrderRefresh((n) => n + 1)
         }
         else if (event === 'error') updateLast((a) => ({ ...a, error: data.message }))
+        else if (event === 'constraints') setRequest(data.labels)
       })
-    } catch (err) {
-      updateLast((a) => ({ ...a, error: (err as Error).message }))
+    } catch {
+      // The connection dropped mid-answer. The server state is safe: reload the cart and any
+      // confirmation card that was already waiting, so the user can carry on.
+      updateLast((a) => ({ ...a, error: 'Connection lost. Your cart and orders are safe.' }))
+      api<{ pending: Pending | null }>(`/api/chat/history?thread_id=${thread}`)
+        .then((h) => {
+          if (!h.pending) return
+          updateLast((a) => ({ ...a, pending: h.pending ?? undefined }))
+          setPending(h.pending)
+        })
+        .catch(() => {})
+      api<Cart>('/api/cart').then(setCart).catch(() => {})
     } finally {
       setBusy(false)
       if (speakOn) speak(spoken)
@@ -226,6 +247,21 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       </aside>
       <div className="flex min-h-0 min-w-0 flex-col">
         <div ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain px-4 py-6">
+          {/* What the user asked for in this chat. Sticky inside the list, so showing or clearing
+              it never moves the input bar. */}
+          {request.length > 0 && (
+            <div
+              className="sticky -top-6 z-10 -mx-4 -mt-6 mb-4 flex flex-wrap gap-1 border-b bg-background px-4 py-2 text-[11px]"
+              aria-label="This request"
+            >
+              <span className="text-muted-foreground">This request:</span>
+              {request.map((label) => (
+                <span key={label} className="rounded-full bg-muted px-2 py-0.5">
+                  {label.replace(' (said in this chat)', '')}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="mx-auto grid w-full max-w-2xl grid-cols-1 gap-4">
             {!entries.length && (
               <div className="grid gap-3 py-10 text-center">
@@ -282,10 +318,20 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                       pending={e.pending}
                       active={!busy && pending === e.pending}
                       onConfirm={() =>
-                        send('', 'confirm', e.pending?.kind === 'cancel_order' ? 'Yes, cancel it' : 'Confirm')
+                        send(
+                          '',
+                          'confirm',
+                          e.pending?.kind === 'cancel_order' ? 'Yes, cancel it' : 'Confirm',
+                          cardId(e.pending),
+                        )
                       }
                       onCancel={() =>
-                        send('', 'cancel', e.pending?.kind === 'cancel_order' ? 'Keep my order' : 'Cancel')
+                        send(
+                          '',
+                          'cancel',
+                          e.pending?.kind === 'cancel_order' ? 'Keep my order' : 'Cancel',
+                          cardId(e.pending),
+                        )
                       }
                       onEdit={() => {
                         setInput('')

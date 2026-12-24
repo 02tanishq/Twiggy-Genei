@@ -582,3 +582,245 @@ def test_a_card_click_keeps_hinglish(db):
         assert preview == prompts.text("preview_ready", "hi")
         placed = "".join(t["text"] for t in kinds(chat.say(action="confirm"), "token"))
         assert placed.startswith("Order ho gaya!")
+
+
+# ---------- consent: numbers, questions, stale buttons ----------
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "yes 2",
+        "order 3",
+        "order?",
+        "ok?",
+        "₹500?",
+        "what is the total?",
+        "yes but make it two",
+        "okay maybe",
+        "haan lekin abhi order mat karna",
+        "yes but don't place it yet",
+        "wait",
+        "change the address",
+    ],  # fmt: skip
+)
+def test_ambiguous_replies_are_never_consent(reply):
+    assert classify_reply(reply) != "yes" and classify_reply(reply, strict=True) != "yes"
+
+
+@pytest.mark.parametrize("reply", ["yes", "yes please", "haan", "haan kar do", "go ahead"])
+def test_explicit_approval_still_works(reply):
+    assert classify_reply(reply) == "yes"
+
+
+@pytest.mark.parametrize("reply", ["cancel?", "cancel 2"])
+def test_cancel_card_needs_a_plain_yes(reply):
+    assert classify_cancel_reply(reply) == "other"
+
+
+def test_number_at_the_card_is_an_edit_not_an_order(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    steps = (call("add_to_cart", dish_id=dish.id), call("preview_order"), AIMessage("Two, got it."))
+    with genie(*steps) as (chat, _):
+        chat.say("one paneer roll please")
+        events = chat.say("yes 2")
+        assert not kinds(events, "order")
+        assert orders_of(db, chat) == 0
+
+
+def test_stale_confirm_button_is_refused(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        (card,) = kinds(chat.say("one paneer roll please"), "confirm")
+        body = {"message": "", "thread_id": chat.thread, "action": "confirm", "expects": "stale-id"}
+        r = chat.client.post("/api/chat", json=body, headers=auth(chat.token))
+        assert [e for e, _ in parse_sse(r.text)] == ["error", "done"]
+        assert orders_of(db, chat) == 0  # the stale click placed nothing
+        body["expects"] = card["preview"]["confirmation_id"]
+        r = chat.client.post("/api/chat", json=body, headers=auth(chat.token))
+        assert kinds(parse_sse(r.text), "order")  # the right card's button still works
+
+
+# ---------- constraints said in the chat ----------
+
+
+def _dish_with(db, allergen):
+    return find_dish(db, where=lambda d: d.allergens == [allergen] and d.veg_type == "veg")
+
+
+def test_chat_allergen_blocks_adding_the_dish(db):
+    dairy = _dish_with(db, "dairy")
+    steps = (call("add_to_cart", dish_id=dairy.id), AIMessage("That one has dairy, sorry."))
+    with genie(*steps, allergens=[]) as (chat, _):
+        events = chat.say("a paneer dish without dairy please")
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "add_to_cart"]
+        assert result["ok"] is False and result["result"]["error"] == "CHAT_RESTRICTION"
+        assert chat.client.get("/api/cart", headers=auth(chat.token)).json()["item_count"] == 0
+        assert "no dairy (said in this chat)" in kinds(events, "constraints")[0]["labels"]
+
+
+def test_chat_restriction_is_kept_on_later_turns(db):
+    peanut = _dish_with(db, "peanut")
+    steps = (
+        AIMessage("Sure, which dish?"),
+        call("add_to_cart", dish_id=peanut.id),
+        AIMessage("ok"),
+    )
+    with genie(*steps, allergens=[]) as (chat, _):
+        chat.say("something spicy with no peanuts")
+        events = chat.say("add the chikki")  # a later turn: the restriction still holds
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "add_to_cart"]
+        assert result["result"]["error"] == "CHAT_RESTRICTION"
+
+
+def test_restriction_said_at_the_confirmation_card_blocks_the_preview(db):
+    dairy = _dish_with(db, "dairy")
+    steps = (
+        call("add_to_cart", dish_id=dairy.id),
+        call("preview_order"),
+        call("preview_order"),
+        AIMessage("Your cart has dairy; let me find another."),
+    )
+    with genie(*steps, allergens=[]) as (chat, _):
+        chat.say("a paneer roll please")
+        events = chat.say("actually, no dairy")  # not consent: back to Genie, which re-previews
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "preview_order"]
+        assert result["result"]["error"] == "CHAT_RESTRICTION"
+        assert not kinds(events, "confirm") and orders_of(db, chat) == 0
+
+
+def test_veg_only_today_overrides_a_nonveg_profile(db):
+    chicken = find_dish(db, where=lambda d: d.veg_type == "nonveg" and not d.allergens)
+    steps = (call("add_to_cart", dish_id=chicken.id), AIMessage("That isn't vegetarian."))
+    with genie(*steps, diet="nonveg", allergens=[]) as (chat, _):
+        events = chat.say("today I only want vegetarian food, chicken roll")
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "add_to_cart"]
+        assert result["result"]["error"] == "CHAT_RESTRICTION"
+
+
+def test_options_drop_dishes_that_break_chat_restrictions(db):
+    dairy, safe = (
+        _dish_with(db, "dairy"),
+        find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg"),
+    )
+    with genie(call("show_options", dish_ids=[dairy.id, safe.id]), allergens=[]) as (chat, _):
+        (shown,) = kinds(chat.say("something without dairy"), "options")
+        assert [o["dish_id"] for o in shown["options"]] == [safe.id]
+
+
+def test_constraints_clear_after_the_order_and_on_start_over(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price < 200)
+    dairy = _dish_with(db, "dairy")
+    steps = (call("add_to_cart", dish_id=dish.id), call("preview_order"),
+             call("add_to_cart", dish_id=dairy.id), AIMessage("Added."))  # fmt: skip
+    with genie(*steps, allergens=[]) as (chat, _):
+        chat.say("a roll without dairy under 200")
+        assert kinds(chat.say("yes"), "order")
+        events = chat.say("now a paneer dish")  # the earlier "without dairy" was for that order
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "add_to_cart"]
+        assert result["ok"] is True
+        assert kinds(chat.say("start over, something nice"), "constraints")[0]["labels"] == []
+
+
+def test_the_brief_conversation_keeps_every_restriction():
+    from app.agent.constraints import RequestConstraints, extract
+
+    state = RequestConstraints()
+    for message in [
+        "I want something spicy under ₹300, vegetarian, no peanuts, delivered within 30 minutes",
+        "Make it two.",
+        "Actually replace it with something cheaper.",
+        "Make it less spicy.",
+        "Today I only want vegetarian food.",
+        "Actually my maximum total is ₹250.",
+        "Something without dairy and peanuts.",
+    ]:
+        state = state.merge(extract(message)[0])
+    assert (state.max_total, state.max_eta, state.max_spice, state.quantity) == (250, 30, 2, 2)
+    assert state.diet == "veg" and state.allergens == ["dairy", "peanut"]
+    # merging never weakens a restriction; only the profile's own ones are dropped from "extra"
+    extra = state.for_profile("veg", ["peanut"])
+    assert extra.diet is None and extra.allergens == ["dairy"]
+    assert state.merge(RequestConstraints(diet="nonveg")).diet == "veg"
+
+
+@pytest.mark.parametrize(
+    ("text", "field", "value"),
+    [
+        ("no nuts please", "allergens", ["peanut", "tree_nut"]),
+        ("I am allergic to sesame", "unsupported", ["sesame"]),
+        ("peanut nahi, 250 ke andar", "max_total", 250),
+        ("kuch teekha chahiye 30 min ke andar", "max_eta", 30),
+        ("order 10 paneer biryanis for the office", "quantity", 10),
+        ("do chicken biryani bhej do", "quantity", 2),
+        ("do you have dosa", "quantity", None),
+        ("no paneer please", "allergens", []),  # avoiding a dish isn't a dairy allergy
+        ("veg fried rice", "diet", None),  # a dish name isn't a diet
+    ],
+)
+def test_extract_constraints(text, field, value):
+    from app.agent.constraints import extract
+
+    assert getattr(extract(text)[0], field) == value
+
+
+# ---------- fast path for option-card clicks, caching, timing ----------
+
+
+def _two_veg_dishes(db):
+    first = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price < 300)
+    other = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg"
+                      and d.restaurant_id != first.restaurant_id)  # fmt: skip
+    return first, other
+
+
+def test_card_click_skips_the_llm_and_keeps_the_quantity(db):
+    dish, _ = _two_veg_dishes(db)
+    with genie(call("show_options", dish_ids=[dish.id])) as (chat, model):
+        chat.say("a paneer roll for two")
+        events = chat.say(f"{dish.name} ({dish.id}), Some Restaurant")  # what a click sends
+        assert model.steps == []  # no LLM call was made (the script would have failed)
+        calls = [(c["name"], c["args"]) for c in kinds(events, "tool_call")]
+        assert calls == [("add_to_cart", {"dish_id": dish.id, "qty": 2}), ("preview_order", {})]
+        (card,) = kinds(events, "confirm")
+        assert card["preview"]["items"][0]["qty"] == 2
+
+
+def test_card_click_with_another_restaurants_cart_goes_to_the_llm(db):
+    dish, other = _two_veg_dishes(db)
+    steps = (call("add_to_cart", dish_id=other.id), AIMessage("Added."),
+             call("show_options", dish_ids=[dish.id]),
+             AIMessage("Your cart has another restaurant's food. Replace it?"))  # fmt: skip
+    with genie(*steps) as (chat, model):
+        chat.say("one paneer roll")
+        chat.say("show me another paneer dish")
+        events = chat.say(f"{dish.name} ({dish.id}), Some Restaurant")
+        assert model.steps == []  # the LLM handled the click, so it can ask first
+        assert not kinds(events, "confirm")
+
+
+def test_identical_searches_in_one_message_run_once(db, monkeypatch):
+    from app.tools import handlers
+
+    real, calls = handlers.search_restaurants, []
+
+    def counting(*args, **kwargs):
+        calls.append(kwargs.get("query"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(handlers, "search_restaurants", counting)
+    steps = (call("search_restaurants", query="dosa"), call("search_restaurants", query="dosa"),
+             AIMessage("Here you go."))  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say("dosa please")
+    assert calls == ["dosa"]
+
+
+def test_done_event_reports_timings(db):
+    with genie(AIMessage("Hello!")) as (chat, _):
+        (done,) = [d for k, d in parse_sse(
+            chat.client.post("/api/chat", json={"message": "paneer roll", "thread_id": "t-timing"},
+                             headers=auth(chat.token)).text) if k == "done"]  # fmt: skip
+    usage = done["usage"]
+    assert usage["total_ms"] >= 0 and usage["first_token_ms"] is not None
+    assert "llm_ms" in usage and usage["by_model"]

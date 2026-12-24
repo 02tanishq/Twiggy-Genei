@@ -55,7 +55,7 @@ async function readEvents(r: Response, onEvent: OnEvent) {
 
 /** POST /api/chat (EventSource can't POST or send a bearer header, so this uses fetch). */
 export async function streamChat(
-  body: { message: string; thread_id: string; action?: 'confirm' | 'cancel' },
+  body: { message: string; thread_id: string; action?: 'confirm' | 'cancel'; expects?: string },
   onEvent: OnEvent,
 ) {
   const r = await fetch('/api/chat', {

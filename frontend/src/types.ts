@@ -45,7 +45,7 @@ export type Preview = {
 // `question` on a confirm card: asked again after a soft reply ("sounds good").
 export type Pending =
   | { kind: 'confirm'; preview: Preview; question?: string }
-  | { kind: 'ack'; ack: string; question: string }
+  | { kind: 'ack'; ack: string; question: string; confirmation_id?: string }
   | {
       kind: 'cancel_order'
       question: string

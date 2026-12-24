@@ -203,6 +203,23 @@ def build_mcp() -> MCPServer:
             return handlers.update_cart_item(db, user, dish_id, qty)
 
     @tool(
+        description="Replace a dish in the cart with another one, e.g. 'swap the paneer for "
+        "something less spicy'. Checks the new dish first (open, safe for the user, same "
+        "restaurant as the rest of the cart) and swaps in one step: if anything fails, nothing "
+        "changes. qty defaults to the replaced dish's quantity."
+    )
+    def replace_cart_item(
+        ctx: Context,
+        dish_id: Annotated[str, Field(description="The dish in the cart to replace")],
+        new_dish_id: Annotated[str, Field(description="The dish to put in its place")],
+        qty: Annotated[
+            int | None, Field(ge=1, le=20, description="Defaults to the replaced quantity")
+        ] = None,
+    ) -> CartView:
+        with user_session(ctx) as (db, user):
+            return handlers.replace_cart_item(db, user, dish_id, new_dish_id, qty)
+
+    @tool(
         description="Remove everything from the cart.",
         annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True),
     )

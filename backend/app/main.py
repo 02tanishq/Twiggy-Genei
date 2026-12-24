@@ -11,7 +11,7 @@ from app.agent.checkpoint import open_checkpointer
 from app.agent.graph import build_graph
 from app.agent.llm import ModelFactory, chat_model
 from app.api import auth, chat, health
-from app.config import settings
+from app.config import DEV_JWT_SECRET, settings
 from app.mcp_server import McpBearerAuth, build_mcp
 from app.tools.errors import TwiggyError
 
@@ -30,6 +30,9 @@ STATIC_DIR = Path(__file__).resolve().parents[1] / "static"  # the built fronten
 
 
 def create_app(model_factory: ModelFactory = chat_model) -> FastAPI:
+    if settings.sqlalchemy_url.startswith("postgresql") and settings.jwt_secret == DEV_JWT_SECRET:
+        # Anyone could sign tokens with the public development secret.
+        raise RuntimeError("Set JWT_SECRET: the development secret can't be used with Postgres.")
     mcp = build_mcp()
     # Stateless + JSON responses: works behind any proxy and on scale-to-zero hosts.
     # host="0.0.0.0" turns off the SDK's localhost-only Host-header check, which would
