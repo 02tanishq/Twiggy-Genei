@@ -277,7 +277,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
     text = _text(state["messages"][-1])
     ask = intent.should_ask(text, snap["vocab"], has_context)
-    lang = "hi" if intent.is_hinglish(text) else "en"  # decided in code, not by the LLM
+    lang = intent.reply_language(text, state.get("lang", "en"))  # in code, not by the LLM
     meal, fits = suggestions.meal_now()
     now = f"{datetime.now(IST):%a %H:%M} IST, {meal} time: {fits}"
     return Command(

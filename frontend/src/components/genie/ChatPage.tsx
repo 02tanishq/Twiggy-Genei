@@ -193,10 +193,11 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   }
 
   const pick = (o: DishOption) =>
-    send(`I'll take ${o.name} (${o.dish_id}) from ${o.restaurant_name}`, undefined, `${o.name}, please`)
+    // Language-neutral on purpose: the conversation's language (English or Hinglish) stays.
+    send(`${o.name} (${o.dish_id}), ${o.restaurant_name}`, undefined, o.name)
 
   return (
-    <div className="grid min-h-0 flex-1 lg:grid-cols-[240px_1fr_320px]">
+    <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)_320px]">
       <aside className="hidden min-h-0 flex-col border-r bg-muted/30 lg:flex">
         <div className="p-3">
           <Button variant="outline" className="w-full" onClick={startNewChat} disabled={busy}>
@@ -223,9 +224,9 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
           {!threads.length && <p className="px-2 text-xs text-muted-foreground">No chats yet.</p>}
         </nav>
       </aside>
-      <div className="flex min-h-0 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-col">
         <div ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain px-4 py-6">
-          <div className="mx-auto grid max-w-2xl gap-4">
+          <div className="mx-auto grid w-full max-w-2xl grid-cols-1 gap-4">
             {!entries.length && (
               <div className="grid gap-3 py-10 text-center">
                 <Sparkles className="mx-auto size-8 text-primary" />
@@ -267,7 +268,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                   {e.text}
                 </div>
               ) : (
-                <div key={i} className="grid max-w-[95%] gap-2">
+                <div key={i} className="grid min-w-0 max-w-[95%] grid-cols-1 gap-2">
                   <ToolTrace steps={e.tools} />
                   {e.text && <div className="text-sm leading-relaxed whitespace-pre-wrap">{e.text}</div>}
                   {busy && i === entries.length - 1 && !e.text && !e.tools.length && (
@@ -361,20 +362,21 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
               <SendHorizontal />
             </Button>
           </div>
-          {(mic.listening || mic.asking || voiceNote) && (
-            <p className="mx-auto mt-2 max-w-2xl text-xs text-muted-foreground" role="status">
-              {mic.asking
-                ? 'Allow the microphone when your browser asks…'
-                : mic.listening
-                  ? 'Listening… speak now (Indian English or Hinglish).'
-                  : voiceNote}
-            </p>
-          )}
-          {cart && cart.items.length > 0 && (
-            <p className="mx-auto mt-2 max-w-2xl text-xs text-muted-foreground lg:hidden">
-              Cart: {cart.item_count} item(s) · {rupees(cart.subtotal)} · {cart.restaurant_name}
-            </p>
-          )}
+          {/* One status line whose space is always kept, so nothing under the input box can
+              make the bar jump (it used to appear and vanish with the cart). */}
+          <p className="mx-auto mt-2 min-h-4 max-w-2xl text-xs leading-4 text-muted-foreground" role="status">
+            {mic.asking ? (
+              'Allow the microphone when your browser asks…'
+            ) : mic.listening ? (
+              'Listening… speak now (Indian English or Hinglish).'
+            ) : voiceNote ? (
+              voiceNote
+            ) : cart && cart.items.length > 0 ? (
+              <span className="lg:hidden">
+                Cart: {cart.item_count} item(s) · {rupees(cart.subtotal)} · {cart.restaurant_name}
+              </span>
+            ) : null}
+          </p>
         </form>
       </div>
       <aside className="hidden overflow-y-auto border-l bg-muted/30 p-4 lg:grid lg:content-start lg:gap-4">

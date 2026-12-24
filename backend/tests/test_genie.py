@@ -21,6 +21,7 @@ from app.agent.intent import (
     classify_cancel_reply,
     classify_reply,
     is_hinglish,
+    reply_language,
     should_ask,
     stated_budget,
     vocabulary,
@@ -555,3 +556,29 @@ def test_provider_chain_falls_back_and_skips_exhausted_models():
     with pytest.raises(llm.LLMUnavailable, match="only: RuntimeError"):
         asyncio.run(_chain_call(broken))
     llm._cooling_until.clear()
+
+
+@pytest.mark.parametrize(
+    ("text", "previous", "expected"),
+    [
+        ("kuch teekha chahiye 300 ke andar", "en", "hi"),
+        ("Kadai Paneer (Special) (D0412), Masala Kitchen 17", "hi", "hi"),  # a card click
+        ("yes", "hi", "hi"),
+        ("haan", "en", "hi"),
+        ("where is my order", "hi", "en"),
+        ("something spicy under 300", "en", "en"),
+    ],
+)
+def test_reply_language_sticks_to_the_conversation(text, previous, expected):
+    assert reply_language(text, previous) == expected
+
+
+def test_a_card_click_keeps_hinglish(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price <= 300)
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, model):
+        model.steps.insert(0, AIMessage("Yeh rahe kuch options."))
+        chat.say("kuch teekha chahiye 300 ke andar")
+        preview = "".join(t["text"] for t in kinds(chat.say(f"{dish.name} ({dish.id})"), "token"))
+        assert preview == prompts.text("preview_ready", "hi")
+        placed = "".join(t["text"] for t in kinds(chat.say(action="confirm"), "token"))
+        assert placed.startswith("Order ho gaya!")

@@ -21,10 +21,10 @@ function VegMark({ type }: { type: string }) {
 export function ToolTrace({ steps }: { steps: ToolStep[] }) {
   if (!steps.length) return null
   return (
-    <div className="grid gap-1">
+    <div className="grid min-w-0 grid-cols-1 gap-1">
       {steps.map((s) => (
-        <Collapsible key={s.id} className="rounded-md border bg-muted/40 text-xs">
-          <CollapsibleTrigger className="group flex w-full items-center gap-2 px-2 py-1.5 text-left">
+        <Collapsible key={s.id} className="min-w-0 rounded-md border bg-muted/40 text-xs">
+          <CollapsibleTrigger className="group flex w-full min-w-0 items-center gap-2 px-2 py-1.5 text-left">
             <ChevronRight className="size-3 transition-transform group-data-[panel-open]:rotate-90" />
             {s.ok === undefined ? (
               <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
@@ -35,11 +35,11 @@ export function ToolTrace({ steps }: { steps: ToolStep[] }) {
             )}
             <span className="font-mono font-medium">{s.name}</span>
             {s.by === 'app' && (
-              <Badge variant="secondary" className="h-4 gap-1 px-1.5 text-[10px]">
+              <Badge variant="secondary" className="h-4 shrink-0 gap-1 px-1.5 text-[10px]">
                 <ShieldCheck className="size-3" /> by app, after your yes
               </Badge>
             )}
-            <span className="truncate text-muted-foreground">{s.summary}</span>
+            <span className="min-w-0 truncate text-muted-foreground">{s.summary}</span>
           </CollapsibleTrigger>
           <CollapsibleContent>
             <pre className="max-h-64 overflow-auto border-t px-2 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">

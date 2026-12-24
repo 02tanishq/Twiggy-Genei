@@ -115,7 +115,7 @@ def next_message(turn: dict, index: int, intent: dict) -> tuple[str, str | None]
         return (HINGLISH["yes"] if hinglish else "yes"), None
     if turn["option_cards"]:
         o = turn["option_cards"][0]
-        return f"I'll take {o['name']} ({o['dish_id']}) from {o['restaurant_name']}", None
+        return f"{o['name']} ({o['dish_id']}), {o['restaurant_name']}", None  # what a click sends
     if "?" in turn["reply"]:
         if index == 0 and not turn["tool_calls"]:
             answer = HINGLISH["answer"] if hinglish else DEFAULT_ANSWER

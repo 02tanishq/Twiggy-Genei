@@ -143,3 +143,24 @@ HINGLISH_COMMON = {"ke", "ka", "ki", "aur", "bhi", "tak", "andar", "wala", "wali
 def is_hinglish(text: str) -> bool:
     words = set(_words(text))
     return bool(words & HINGLISH_STRONG) or len(words & HINGLISH_COMMON) >= 2
+
+
+# Common English words. A message needs two of them to switch the conversation to English, so a
+# neutral message ("yes", a dish name, an option-card click) keeps the language it was in.
+ENGLISH = {
+    "i", "want", "would", "like", "please", "the", "for", "me", "my", "is", "are", "what",
+    "where", "when", "how", "can", "could", "get", "give", "show", "something", "some", "under",
+    "with", "without", "and", "to", "of", "in", "from", "it", "this", "that", "you", "need",
+    "make", "order", "take", "an", "am", "have", "there", "any",
+}  # fmt: skip
+
+
+def reply_language(text: str, previous: str = "en") -> str:
+    """'hi' (Hinglish) or 'en' for the app's replies, decided in code. Clear Hinglish switches to
+    Hinglish, clear English (2+ common English words) switches to English, anything else keeps
+    the conversation's language."""
+    if is_hinglish(text):
+        return "hi"
+    if len(set(_words(text)) & ENGLISH) >= 2:
+        return "en"
+    return previous
