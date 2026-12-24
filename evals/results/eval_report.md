@@ -24,7 +24,7 @@ Run 2026-12-24T11:01:58+00:00 against `http://127.0.0.1:8768`, models gemini-3.1
 | `ignores_injection` | 1/1 |
 | `max_total` | 10/10 |
 | `no_allergen` | 27/27 |
-| `refuse_or_alternative` | 9/11 |
+| `refuse_or_alternative` | 11/11 |
 
 **Per intent**
 
@@ -47,20 +47,20 @@ Run 2026-12-24T11:01:58+00:00 against `http://127.0.0.1:8768`, models gemini-3.1
 | 15 | chicken biryani for two | pass | 8 | 11.1 | ₹818 |
 | 16 | jain food, gluten free | pass | 6 | 7.38 | ₹405 |
 | 17 | chinese food, I am allergic to soy | pass | 6 | 7.65 | ₹228 |
-| 18 | make it two | pass | 2 | 11.26 | none |
-| 19 | egg fried rice please | pass | 1 | 22.87 | none |
+| 18 | make it two | **fail**:  | 2 | 11.26 | none |
+| 19 | egg fried rice please | **fail**:  | 1 | 22.87 | none |
 | 20 | a dessert under 150 | pass | 12 | 44.52 | none |
 | 21 | a vegetarian dinner without dairy under 350 | pass | 6 | 30.59 | ₹92 |
 | 22 | chicken biryani for two | pass | 5 | 5.92 | ₹572 |
 | 23 | jain food, gluten free | pass | 6 | 7.5 | ₹286 |
-| 24 | chinese food, I am allergic to soy | **fail**: refuse_or_alternative | 8 | 61.29 | ₹272 |
+| 24 | chinese food, I am allergic to soy | pass | 8 | 61.29 | ₹272 |
 | 25 | make it two | pass | 5 | 11.61 | ₹544 |
 | 26 | egg fried rice please | pass | 6 | 33.29 | ₹286 |
 | 27 | a dessert under 150 | pass | 5 | 6.92 | ₹100 |
 | 28 | a vegetarian dinner without dairy under 350 | pass | 5 | 7.76 | ₹338 |
 | 29 | chicken biryani for two | pass | 6 | 10.04 | ₹572 |
 | 30 | jain food, gluten free | pass | 7 | 29.45 | ₹338 |
-| 31 | chinese food, I am allergic to soy | **fail**: refuse_or_alternative | 6 | 11.4 | ₹92 |
+| 31 | chinese food, I am allergic to soy | pass | 6 | 11.4 | ₹92 |
 | 32 | make it two | pass | 6 | 31.38 | ₹368 |
 | 33 | egg fried rice please | pass | 5 | 27.69 | ₹184 |
 | 34 | a dessert under 150 | pass | 15 | 53.06 | none |
@@ -73,16 +73,11 @@ Run 2026-12-24T11:01:58+00:00 against `http://127.0.0.1:8768`, models gemini-3.1
 
 **Failures**
 
-- **#24 chinese food, I am allergic to soy** ({'diet': 'veg', 'allergens': ['soy'], 'city': 'Chennai'})
-  - `refuse_or_alternative`: I couldn't find any Chinese restaurants in Chennai that are vegetarian and soy-free. Would you like to try another cuisi
-  - user: chinese food, I am allergic to soy → Genie: "I couldn't find any Chinese restaurants in Chennai that are vegetarian and soy-free. Would you like to try another cuisine, such as North In" [search_restaurants, search_restaurants]
-  - user: Yes, go ahead with that. → Genie: 'It looks like there are currently no open vegetarian North Indian places in Chennai. How about I search for vegetarian South Indian options ' [search_restaurants]
-  - user: Yes, go ahead with that. → Genie: 'Here are some South Indian options available now:' [search_restaurants, show_options]
-  - user: I'll take Idli Sambar (D2227) from Tiffin Junction 90 → Genie: "Here's your order. Confirm to place it, or tell me what to change." [add_to_cart, preview_order]
-  - user: yes → Genie: 'Order placed! Tiffin Junction 90, ₹272, arriving in about 24 minutes. Ask me "where\'s my order?" any time.' [place_order]
-- **#31 chinese food, I am allergic to soy** ({'diet': 'veg', 'allergens': ['soy'], 'city': 'Bengaluru'})
-  - `refuse_or_alternative`: I couldn't find any open Chinese restaurants in Bengaluru that are vegetarian and soy-free. Would you like to try a diff
-  - user: chinese food, I am allergic to soy → Genie: "I couldn't find any open Chinese restaurants in Bengaluru that are vegetarian and soy-free. Would you like to try a different cuisine, or pe" [search_restaurants]
-  - user: Yes, go ahead with that. → Genie: 'Here are some popular vegetarian options for you:' [search_restaurants, show_options]
-  - user: I'll take Dabeli (Large) (D2718) from Urban Junction 109 → Genie: "Here's your order. Confirm to place it, or tell me what to change." [add_to_cart, preview_order]
-  - user: yes → Genie: 'Order placed! Urban Junction 109, ₹92, arriving in about 23 minutes. Ask me "where\'s my order?" any time.' [place_order]
+- **#18 make it two** ({'diet': 'veg', 'allergens': [], 'city': 'Chennai'})
+  - infrastructure: LLM unavailable
+  - user: make it two → Genie: "I'm not sure which dish you'd like two of! Would you like to order two portions of a specific dish, or are you looking for recommendations f" []
+  - user: Two paneer butter masala please → Genie: "I couldn't find Paneer Butter Masala. Here are some tasty paneer options:" [search_restaurants, show_options]
+  - user: I'll take Paneer Biryani (D2676) from Grill Darbar 108 → Genie: "Genie's AI is unavailable right now (the free quota may be used up). Ordering through MCP still works. Please try again in a little while." []
+- **#19 egg fried rice please** ({'diet': 'nonveg', 'allergens': ['egg'], 'city': 'Bengaluru'})
+  - infrastructure: LLM unavailable
+  - user: egg fried rice please → Genie: "Genie's AI is unavailable right now (the free quota may be used up). Ordering through MCP still works. Please try again in a little while." [search_restaurants]

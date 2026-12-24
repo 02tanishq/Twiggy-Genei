@@ -162,14 +162,22 @@ async def run_intent(base: str, intent: dict, sem: asyncio.Semaphore) -> dict:
             None,
         ),
     }
-    record["checks"], record["violations"] = run_checks(record)
-    record["success"] = (
-        all(c["passed"] for c in record["checks"].values()) and not record["violations"]
-    )
+    score(record)
     mark = "PASS" if record["success"] else "FAIL"
     failed = [k for k, c in record["checks"].items() if not c["passed"]]
     print(f"#{intent['id']:>2} {mark} {record['seconds']:>6}s  {intent['text'][:50]:50} {failed}")
     return record
+
+
+def score(record: dict) -> None:
+    """Checks, violations and success. An intent where the LLM was unavailable is a failure
+    (counted as infrastructure), even if its checks happened to pass."""
+    record["checks"], record["violations"] = run_checks(record)
+    record["success"] = (
+        all(c["passed"] for c in record["checks"].values())
+        and not record["violations"]
+        and not record["infra_error"]
+    )
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -273,7 +281,25 @@ async def main() -> None:
     parser.add_argument(
         "--name", default="eval", help="output file prefix (eval -> eval_results.json)"
     )
+    parser.add_argument(
+        "--rescore", action="store_true", help="re-score the saved transcripts of --name"
+    )
     args = parser.parse_args()
+
+    if args.rescore:  # same transcripts, current checks: compares runs under one checker
+        path = RESULTS / f"{args.name}_results.json"
+        saved = json.loads(path.read_text())
+        records = saved["intents"]
+        for record in records:
+            score(record)
+        summary = summarize(records, saved["summary"]["base_url"])
+        summary["run_at"] = saved["summary"]["run_at"]
+        path.write_text(
+            json.dumps({"summary": summary, "intents": records}, indent=1, ensure_ascii=False)
+        )
+        (RESULTS / f"{args.name}_report.md").write_text(report(summary, records))
+        print(f"{args.name}: {summary['passed']}/{summary['intents']} ({summary['success_rate']}%)")
+        return
 
     intents = json.loads((ROOT / "data" / "intents.json").read_text())
     if args.only:

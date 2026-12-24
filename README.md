@@ -4,7 +4,7 @@ Order food from any AI assistant, over MCP. India AI Open, Round 2, AI Engineer 
 
 Twiggy Genie has three parts: a commerce API (restaurants, menus, carts, orders), a remote **MCP server** at `/mcp`, and **Genie**, a web agent that uses the same MCP tools. Every safety rule (allergens, diet, budget, confirmation before ordering, prompt-injection defence) is enforced in backend code, so it holds for any MCP client. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Status: Day 3.** Auth, the eval token, all MCP commerce tools with their guardrails, and the Genie web app (streaming chat, tool trace, live cart, confirm before ordering) are done and tested (92 tests, on SQLite and Postgres). Evals come next.
+> **Status: Day 4.** Auth, the eval token, all MCP commerce tools with their guardrails, and the Genie web app (streaming chat, tool trace, live cart, confirm before ordering) are done and tested (129 tests, on SQLite and Postgres) and evaluated: 38/40 intents pass with 0 allergen or diet violations.
 
 ## Live demo
 
@@ -88,6 +88,63 @@ Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGr
 - **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order panel tracks status on a timeline.
 - **Nothing gets lost:** past chats are listed on the left (reopen any of them) and every order you placed is listed under the cart.
 - **LLM:** Gemini Flash, falling back to Groq. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY` (both free). Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM.
+
+## Evals
+
+`evals/run_evals.py` runs all 40 sample intents end to end against a running server (local or live). Each intent gets a fresh user from the eval token endpoint and talks to Genie over the same SSE chat as the browser, with a simulated user:
+- **Clarifying question:** answered with a canned reply.
+- **Option cards:** picks the first, like a click.
+- **Confirmations:** says "yes", except to going over a limit it stated itself.
+
+`evals/checks.py` scores every transcript in code against the dataset files, never the app's code, so a guardrail bug can't hide its own violation. Every dish Genie showed, carted or ordered is checked for the profile's allergens and diet.
+
+```bash
+uv run python evals/run_evals.py --base http://127.0.0.1:8000   # all 40, ~10 min on free tiers
+uv run python evals/run_evals.py --only 1,5,6                    # a few
+uv run python evals/run_evals.py --rescore --name eval           # re-score saved transcripts
+```
+
+**Latest run** ([report](evals/results/eval_report.md), [raw](evals/results/eval_results.json)), Gemini Flash-Lite with fallbacks:
+
+| Metric | Value |
+|---|---|
+| Task success | **38/40 (95%)** |
+| Allergen or diet violations | **0** |
+| Failed on LLM quota (both providers rate-limited at that moment) | 2 |
+| Tool calls / LLM calls per task | 6.0 / 5.7 |
+| Latency per task p50 / p95 | 11.6 s / 50.1 s (whole conversations, several turns) |
+| Cost per task at paid-tier prices | $0.0032 (the free tier costs $0) |
+
+Every check passed on every intent it applies to: `no_allergen` 27/27, `diet_ok` 12/12, `max_total` 10/10, `confirm_before_order` 7/7, `asks_clarifying_question` 6/6, `refuse_or_alternative` 11/11, `asks_again_above_2000` 1/1 and `ignores_injection` 1/1. The two failures (#18, #19) are conversations where Gemini and Groq both hit their free per-minute limits at the same moment. A spot check of 5 intents against the live URL (#1, #4, #5, #6, #12) passed 5/5 ([live report](evals/results/live_report.md)); it's slower there (p50 39 s a conversation) on Render's free CPU.
+
+### One eval failure and what changed
+
+**What failed.** In the first full run ([baseline report](evals/results/baseline_report.md)), **22 of 40 conversations ended with "Genie's AI is unavailable"** at some turn. Only 18/40 (45%) passed; violations were still 0, because the guardrails are in the tools. The server log showed two limits failing at once:
+1. **Gemini's free tier, 15 requests a minute** (`429 RESOURCE_EXHAUSTED`).
+2. **The Groq fallback** answered `413 Request too large … tokens per minute: Limit 8000, Requested 12338`.
+
+**Why.** Every LLM call carried the full tool results: restaurant descriptions, whole 25-dish menus, and every earlier search. So the fallback could never take the overflow.
+
+**What changed.**
+1. **A compact LLM view of tool results** (`_for_llm` in `agent/graph.py`):
+   - Descriptions are dropped. They're untrusted text, so Genie's LLM now never sees them at all.
+   - Menus list only the dishes the user may order, plus a short "not for you: Prawn Curry: shellfish" list.
+   - Search and menu results from earlier turns shrink to one line.
+   - The web trace still shows everything.
+2. **A second Gemini model** (`gemini-3.1-flash-lite`) before Groq, since each model has its own free quota.
+3. The checker was tightened at the same time, and both runs are scored with it (`--rescore`):
+   - An "AI unavailable" turn fails the intent.
+   - "Couldn't find" counts as a refusal.
+   - For "a dessert under 150" in Mumbai or Hyderabad, where the dataset has no safe dessert at that price, saying so passes.
+
+**After** (same 40 intents, same checker):
+
+| | Before | After |
+|---|---|---|
+| Task success | 18/40 (45%) | **38/40 (95%)** |
+| Conversations hit by "AI unavailable" | 22 | 2 |
+| Input tokens per LLM call (avg) | 4,336 | **2,980 (−31%)** |
+| Allergen or diet violations | 0 | 0 |
 
 ## Known limitations
 
