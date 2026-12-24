@@ -27,16 +27,10 @@ export async function api<T>(path: string, method = 'GET', json?: unknown): Prom
   return r.json()
 }
 
-/** POST /api/chat and call onEvent for each server-sent event as it arrives. */
-export async function streamChat(
-  body: { message: string; thread_id: string; action?: 'confirm' | 'cancel' },
-  onEvent: (event: string, data: any) => void,
-) {
-  const r = await fetch('/api/chat', {
-    method: 'POST',
-    headers: headers(true),
-    body: JSON.stringify(body),
-  })
+type OnEvent = (event: string, data: any) => void
+
+/** Calls onEvent for each server-sent event of a fetch() response as it arrives. */
+async function readEvents(r: Response, onEvent: OnEvent) {
   if (!r.ok || !r.body) throw new Error(errorMessage(await r.json().catch(() => ({})), r.status))
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
@@ -57,4 +51,22 @@ export async function streamChat(
       if (data.length) onEvent(event, JSON.parse(data.join('\n')))
     }
   }
+}
+
+/** POST /api/chat (EventSource can't POST or send a bearer header, so this uses fetch). */
+export async function streamChat(
+  body: { message: string; thread_id: string; action?: 'confirm' | 'cancel' },
+  onEvent: OnEvent,
+) {
+  const r = await fetch('/api/chat', {
+    method: 'POST',
+    headers: headers(true),
+    body: JSON.stringify(body),
+  })
+  await readEvents(r, onEvent)
+}
+
+/** A GET event stream, e.g. live order tracking. Resolves when the server ends the stream. */
+export async function streamGet(path: string, onEvent: OnEvent, signal: AbortSignal) {
+  await readEvents(await fetch(path, { headers: headers(false), signal }), onEvent)
 }

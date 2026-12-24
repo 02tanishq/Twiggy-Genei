@@ -19,12 +19,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.agent import prompts
 from app.agent.graph import ACK_QUESTION, GenieContext, _text
 from app.auth.deps import CurrentUser, DbSession
 from app.auth.jwt import bearer_token, decode_token
-from app.db.models import ChatThread, as_utc, utcnow
+from app.config import settings
+from app.db.models import ChatThread, User, as_utc, utcnow
 from app.db.session import SessionLocal
+from app.services import memory
 from app.tools import handlers
+from app.tools.errors import TwiggyError
 from app.tools.schemas import CartView, OrderTracking
 
 log = logging.getLogger("genie.api")
@@ -61,7 +65,12 @@ class ThreadSummary(BaseModel):
 
 def _config(user_id: uuid.UUID, thread_id: str) -> dict:
     # Namespaced by user: one user can never load another user's thread.
-    return {"configurable": {"thread_id": f"{user_id}:{thread_id}"}}
+    # run_name / metadata only label LangSmith traces (when tracing is on).
+    return {
+        "configurable": {"thread_id": f"{user_id}:{thread_id}"},
+        "run_name": "genie",
+        "metadata": {"user_id": str(user_id), "thread": thread_id},
+    }
 
 
 def _touch_thread(user_id: uuid.UUID, thread_id: str, message: str) -> None:
@@ -102,19 +111,24 @@ async def chat(
         return
     await asyncio.to_thread(_touch_thread, user_id, body.thread_id, body.message.strip())
     try:
-        async for mode, chunk in genie.astream(
-            graph_input, config, context=ctx, stream_mode=["messages", "custom"]
-        ):
-            if mode == "custom":
-                yield ServerSentEvent(event=chunk["type"], data=chunk["data"])
-                continue
-            message, _ = chunk
-            if message.name == ACK_QUESTION:  # already shown as a confirm card
-                continue
-            if isinstance(message, AIMessage) and (text := _text(message)):
-                yield ServerSentEvent(event="token", data={"text": text})
+        # One deadline for the whole message, so slow providers can't keep the user waiting.
+        async with asyncio.timeout(settings.chat_deadline_seconds):
+            async for mode, chunk in genie.astream(
+                graph_input, config, context=ctx, stream_mode=["messages", "custom"]
+            ):
+                if mode == "custom":
+                    yield ServerSentEvent(event=chunk["type"], data=chunk["data"])
+                    continue
+                message, _ = chunk
+                if message.name == ACK_QUESTION:  # already shown as a confirm card
+                    continue
+                if isinstance(message, AIMessage) and (text := _text(message)):
+                    yield ServerSentEvent(event="token", data={"text": text})
         for item in (await genie.aget_state(config)).interrupts:
             yield ServerSentEvent(event="confirm", data=item.value)
+    except TimeoutError:
+        log.warning("chat turn hit the %ss deadline", settings.chat_deadline_seconds)
+        yield ServerSentEvent(event="error", data={"message": prompts.SLOW})
     except Exception:
         log.exception("chat turn failed")
         yield ServerSentEvent(event="error", data={"message": "Genie hit an error. Try again."})
@@ -154,6 +168,12 @@ def chat_threads(user: CurrentUser, db: DbSession) -> list[ThreadSummary]:
     ]
 
 
+@router.get("/memory")
+def get_memory(user: CurrentUser, db: DbSession) -> dict:
+    """What the user usually orders (G2): the web app offers it as "Your usual" on a new chat."""
+    return {"usual": memory.preferences(db, user)}
+
+
 @router.get("/cart", response_model=CartView)
 def get_cart(user: CurrentUser, db: DbSession) -> CartView:
     return handlers.view_cart(db, user)
@@ -167,6 +187,36 @@ def list_orders(user: CurrentUser, db: DbSession) -> list[OrderTracking]:
 @router.get("/orders/latest", response_model=OrderTracking)
 def latest_order(user: CurrentUser, db: DbSession) -> OrderTracking:
     return handlers.track_order(db, user)
+
+
+DONE = ("DELIVERED", "CANCELLED")
+
+
+def _track(user_id: uuid.UUID, order_id: str) -> dict:
+    with SessionLocal() as db:
+        user = db.get(User, user_id)
+        return handlers.track_order(db, user, order_id).model_dump(mode="json")
+
+
+@router.get("/orders/{order_id}/stream", response_class=EventSourceResponse)
+async def order_stream(order_id: str, auth: TokenUser) -> AsyncIterator[ServerSentEvent]:
+    """Live tracking (G3): a `status` event whenever the status or the minutes left change,
+    until the order is delivered or cancelled. Status is computed from timestamps, so each
+    check is one cheap read. Someone else's order gets an `error` event (NOT_FOUND)."""
+    last = None
+    while True:
+        try:
+            tracking = await asyncio.to_thread(_track, auth[0], order_id)
+        except TwiggyError as e:
+            yield ServerSentEvent(event="error", data=e.payload)
+            return
+        now = (tracking["status"], tracking["eta_remaining_minutes"])
+        if now != last:
+            last = now
+            yield ServerSentEvent(event="status", data=tracking)
+        if tracking["status"] in DONE:
+            return
+        await asyncio.sleep(settings.track_poll_seconds)
 
 
 @router.get("/orders/{order_id}", response_model=OrderTracking)

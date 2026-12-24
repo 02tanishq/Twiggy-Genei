@@ -4,8 +4,10 @@ load_context -> ask (one clarifying question) -> END
              -> agent <-> tools
                              -> END            after show_options (the user picks next)
                              -> confirm_gate   after a successful preview_order
-confirm_gate: interrupt() until the human says yes (and yes to each required ack), then
-GRAPH CODE calls place_order. The LLM is never given place_order.
+                             -> cancel_gate    when the LLM asks to cancel an order
+confirm_gate: interrupt() until the human says yes (and yes to each extra question), then
+GRAPH CODE calls place_order. The LLM is never given place_order, and its cancel_order calls
+only ever reach the user as a question: cancel_gate cancels after their yes.
 """
 
 import asyncio
@@ -28,6 +30,7 @@ from app.agent.llm import LLMUnavailable, ModelFactory, record_usage
 from app.agent.mcp_bridge import HIDDEN_FROM_LLM, ToolResult, call_tool, mcp_session, tool_specs
 from app.db.models import Dish, Restaurant, User
 from app.db.session import SessionLocal
+from app.services import memory
 from app.tools import handlers
 from app.tools.errors import TwiggyError
 from app.tools.guardrails import dish_conflicts
@@ -58,8 +61,10 @@ class GenieContext:
 
 class GenieState(MessagesState):
     context: str  # profile, cart and latest order, refreshed every turn
-    budget: int | None
+    budget: int | None  # the profile budget
+    stated_limit: int | None  # "under 300" in the chat: kept until an order is placed
     pending: dict | None  # the preview waiting for the user's yes
+    pending_cancel: dict | None  # the order the LLM asked to cancel, waiting for the user's yes
 
 
 # ---------- helpers ----------
@@ -73,11 +78,25 @@ def _text(message: AnyMessage) -> str:
 
 
 def _recent(messages: list[AnyMessage]) -> list[AnyMessage]:
-    """The last HISTORY messages, starting at a user message (never an orphan tool result)."""
+    """The last HISTORY messages, starting at a user message (never an orphan tool result).
+
+    Search and menu results from earlier turns become their one-line summary: the cart, the
+    latest order and the profile are in the system prompt every turn anyway.
+    """
     recent = messages[-HISTORY:]
     while recent and not isinstance(recent[0], HumanMessage):
         recent = recent[1:]
-    return recent
+    last_user = max((i for i, m in enumerate(recent) if isinstance(m, HumanMessage)), default=0)
+    return [
+        ToolMessage(
+            f"[earlier result, shortened: {m.artifact or m.name}]",
+            tool_call_id=m.tool_call_id,
+            name=m.name,
+        )
+        if i < last_user and isinstance(m, ToolMessage) and m.name in BIG_RESULTS
+        else m
+        for i, m in enumerate(recent)
+    ]
 
 
 def _snapshot(user_id: str) -> dict:
@@ -93,7 +112,13 @@ def _snapshot(user_id: str) -> dict:
             k: getattr(user, k)
             for k in ("diet", "allergens", "avoid", "city", "default_budget", "address_text")
         }
-        return {"profile": profile, "cart": cart, "order": order, "vocab": intent.vocabulary(db)}
+        return {
+            "profile": profile,
+            "cart": cart,
+            "order": order,
+            "memory": memory.preferences(db, user),
+            "vocab": intent.vocabulary(db),
+        }
 
 
 def _options(user_id: str, dish_ids: list[str]) -> list[dict]:
@@ -137,6 +162,8 @@ def _summary(name: str, result: ToolResult) -> str:
         return f"{d['item_count']} item(s), Rs {d['subtotal']}"
     if name == "preview_order":
         return f"Rs {d['total']}, ETA {d['eta_minutes']} min, acks {d['required_acks'] or 'none'}"
+    if d.get("awaiting_user_confirmation"):  # an intercepted cancel_order
+        return "waiting for the user's yes"
     if name in ("place_order", "track_order", "cancel_order"):
         return f"{d['order_id'][:8]}: {d['status']}"
     if name == "show_options":
@@ -144,22 +171,93 @@ def _summary(name: str, result: ToolResult) -> str:
     return "ok"
 
 
+DISH_KEYS = ("dish_id", "name", "price", "spice_level", "veg_type", "eta_minutes")
+BIG_RESULTS = {"search_restaurants", "get_menu"}  # shortened once the user has moved on
+
+
+def _for_llm(name: str, data: dict) -> dict:
+    """What the LLM sees of a tool result: what it needs to choose and explain, nothing more.
+
+    Leaves out restaurant descriptions (untrusted text, so the LLM never sees them) and lists
+    dishes the user can't have only by name and reason. The full result still goes to the web
+    app's trace. Keeps requests small enough for free tiers (Groq allows 8,000 tokens a minute).
+    """
+    if "error" in data:
+        keys = ("error", "message", "details", "suggestions")
+        return {k: data[k] for k in keys if data.get(k)}
+    if name == "search_restaurants":
+        restaurants = [
+            {
+                **{k: r[k] for k in ("restaurant_id", "name", "cuisine", "rating", "eta_minutes")},
+                "dishes": [{k: d[k] for k in DISH_KEYS} for d in r["matching_safe_dishes"]],
+            }
+            for r in data["restaurants"]
+        ]
+        return {"count": data["count"], "note": data.get("note"), "restaurants": restaurants}
+    if name == "get_menu":
+        dishes = data["dishes"]
+        return {
+            **{k: data[k] for k in ("restaurant_id", "name", "cuisine", "is_open", "note")},
+            "dishes_you_can_order": [
+                {k: d[k] for k in DISH_KEYS} for d in dishes if d["allowed_for_user"]
+            ],
+            "not_for_this_user": [
+                f"{d['name']}: {', '.join(d['conflicts'])}"
+                for d in dishes
+                if not d["allowed_for_user"]
+            ][:10],
+        }
+    if name == "track_order":
+        return {k: v for k, v in data.items() if k != "timeline"}
+    return data
+
+
 def _tool_message(call_id: str, name: str, result: ToolResult) -> ToolMessage:
-    content = json.dumps(result.data, separators=(",", ":"), ensure_ascii=False, default=str)
+    data = _for_llm(name, result.data)
+    content = json.dumps(data, separators=(",", ":"), ensure_ascii=False, default=str)
     status = "success" if result.ok else "error"
-    return ToolMessage(content=content, tool_call_id=call_id, name=name, status=status)
+    # artifact: the one-line summary that replaces a big result in later turns
+    artifact = _summary(name, result)
+    return ToolMessage(content, tool_call_id=call_id, name=name, status=status, artifact=artifact)
 
 
-def _reply(answer: Any) -> tuple[str, str]:
+def _reply(answer: Any, strict: bool = False, cancel: bool = False) -> tuple[str, str]:
     """(kind, text) from a resume value: buttons send an action, typed replies are classified."""
     answer = answer if isinstance(answer, dict) else {"text": str(answer)}
     text = (answer.get("text") or "").strip()
     action = answer.get("action")
     if action == "confirm":
-        return "yes", text or "Yes, place it."
+        return "yes", text or ("Yes, cancel it." if cancel else "Yes, place it.")
     if action == "cancel":
-        return "no", text or "No, don't place it."
-    return intent.classify_reply(text), text
+        return "no", text or ("No, keep my order." if cancel else "No, don't place it.")
+    if cancel:
+        return intent.classify_cancel_reply(text), text
+    return intent.classify_reply(text, strict), text
+
+
+def _ask(payload: dict, said: list[AnyMessage], strict: bool = False, cancel: bool = False) -> str:
+    """interrupt() until the reply is clear. A soft approval ("sounds good") is asked again."""
+    while True:
+        kind, text = _reply(interrupt(payload), strict, cancel)
+        said.append(HumanMessage(text))
+        if kind != "soft":
+            return kind
+        question = " ".join(filter(None, [prompts.SOFT_YES, payload.get("question")]))
+        said.append(AIMessage(prompts.SOFT_YES, name=ACK_QUESTION))
+        payload = {**payload, "question": question}
+
+
+async def _app_call(ctx: GenieContext, name: str, args: dict) -> ToolResult:
+    """A tool call made by graph code after the user's yes, shown in the trace as 'by app'."""
+    write = get_stream_writer()
+    call_id = f"gate-{uuid.uuid4().hex[:8]}"
+    write({"type": "tool_call", "data": {"id": call_id, "name": name, "args": args, "by": "app"}})
+    async with mcp_session(ctx.app, ctx.token) as session:
+        result = await call_tool(session, name, args)
+    summary = _summary(name, result)
+    data = {"id": call_id, "name": name, "ok": result.ok, "summary": summary, "result": result.data}
+    write({"type": "tool_result", "data": data})
+    return result
 
 
 # ---------- nodes ----------
@@ -169,14 +267,19 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     snap = await asyncio.to_thread(_snapshot, runtime.context.user_id)
     get_stream_writer()({"type": "cart", "data": snap["cart"]})
     has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
-    ask = intent.should_ask(_text(state["messages"][-1]), snap["vocab"], has_context)
+    text = _text(state["messages"][-1])
+    ask = intent.should_ask(text, snap["vocab"], has_context)
     now = datetime.now(IST).strftime("%a %H:%M")
     return Command(
         goto="ask" if ask else "agent",
         update={
-            "context": prompts.context(snap["profile"], snap["cart"], snap["order"], now),
+            "context": prompts.context(
+                snap["profile"], snap["cart"], snap["order"], now, snap["memory"]
+            ),
             "budget": snap["profile"]["default_budget"],
+            "stated_limit": intent.stated_budget(text) or state.get("stated_limit"),
             "pending": None,
+            "pending_cancel": None,
         },
     )
 
@@ -223,7 +326,9 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     ai = state["messages"][-1]
     out: list[AnyMessage] = []
     pending = None
+    pending_cancel = None
     shown: list[dict] = []
+    limit = state.get("stated_limit")
     async with mcp_session(ctx.app, ctx.token) as session:
         for call in ai.tool_calls:
             name, args = call["name"], call.get("args") or {}
@@ -246,8 +351,18 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                         "app places the order after the user confirms.",
                     },
                 )
+            elif name == "cancel_order":
+                # Cancelling can't be undone: ask the user first (cancel_gate) if it can happen.
+                order = await call_tool(session, "track_order", args)
+                if order.ok and order.data["cancellable"]:
+                    keys = ("order_id", "restaurant_name", "items", "total", "status")
+                    pending_cancel = {k: order.data[k] for k in keys}
+                    result = ToolResult(True, {"awaiting_user_confirmation": True, **args})
+                else:  # it will fail (not found, or too late) without side effects
+                    result = await call_tool(session, name, args)
             else:
                 result = await call_tool(session, name, args)
+            summary = _summary(name, result)
             write(
                 {
                     "type": "tool_result",
@@ -255,7 +370,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                         "id": call["id"],
                         "name": name,
                         "ok": result.ok,
-                        "summary": _summary(name, result),
+                        "summary": summary,
                         "result": result.data,
                     },
                 }
@@ -263,7 +378,12 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
             if result.ok and name in CART_TOOLS:
                 write({"type": "cart", "data": result.data})
             if result.ok and name == "preview_order":
-                pending = result.data
+                pending = dict(result.data)
+                if limit and pending["total"] > limit:  # shown on the card, asked in the gate
+                    pending["warnings"] = [
+                        *pending["warnings"],
+                        f"₹{pending['total']:,} is above the ₹{limit:,} you asked for.",
+                    ]
             out.append(_tool_message(call["id"], name, result))
 
     said_something = bool(_text(ai).strip())
@@ -273,6 +393,13 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                 AIMessage("Here's your order. Confirm to place it, or tell me what to change.")
             )
         return Command(goto="confirm_gate", update={"messages": out, "pending": pending})
+    if pending_cancel:
+        if not said_something:  # the card asks the question; history keeps the turn order
+            question = prompts.cancel_question(pending_cancel)
+            out.append(AIMessage(question, name=ACK_QUESTION))
+        return Command(
+            goto="cancel_gate", update={"messages": out, "pending_cancel": pending_cancel}
+        )
     if shown:
         intro = next(
             (c["args"].get("intro") for c in ai.tool_calls if c["name"] == "show_options"), None
@@ -288,19 +415,22 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     """Human in the loop. Code before each interrupt() re-runs on resume, so nothing with side
     effects happens until every answer is in."""
     preview = state["pending"]
+    limit = state.get("stated_limit")
     said: list[AnyMessage] = []
 
-    kind, text = _reply(interrupt({"kind": "confirm", "preview": preview}))
-    said.append(HumanMessage(text))
+    kind = _ask({"kind": "confirm", "preview": preview}, said)
+    # Extra questions, each needing its own explicit yes ("ok" or "great" isn't enough here):
+    # a limit stated in the chat (checked by Genie), then the server's required acks.
+    over_limit = [prompts.OVER_LIMIT] if limit and preview["total"] > limit else []
     acks: list[str] = []
-    for ack in preview["required_acks"]:
+    for ack in over_limit + preview["required_acks"]:
         if kind != "yes":
             break
-        question = prompts.ack_question(ack, preview["total"], state.get("budget"))
+        question = prompts.ack_question(ack, preview["total"], state.get("budget"), limit)
         said.append(AIMessage(question, name=ACK_QUESTION))  # history only; the card showed it
-        kind, text = _reply(interrupt({"kind": "ack", "ack": ack, "question": question}))
-        said.append(HumanMessage(text))
-        acks.append(ack)
+        kind = _ask({"kind": "ack", "ack": ack, "question": question}, said, strict=True)
+        if ack != prompts.OVER_LIMIT:
+            acks.append(ack)
 
     if kind == "no":
         said.append(
@@ -311,37 +441,36 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
         return Command(goto="agent", update={"messages": said, "pending": None})
 
     ctx = runtime.context
-    write = get_stream_writer()
     args = {"confirmation_id": preview["confirmation_id"], "acks": acks}
-    call_id = f"gate-{uuid.uuid4().hex[:8]}"
-    write(
-        {
-            "type": "tool_call",
-            "data": {"id": call_id, "name": "place_order", "args": args, "by": "app"},
-        }
-    )
+    result = await _app_call(ctx, "place_order", args)
     async with mcp_session(ctx.app, ctx.token) as session:
-        result = await call_tool(session, "place_order", args)
         cart = await call_tool(session, "view_cart", {})
-    write(
-        {
-            "type": "tool_result",
-            "data": {
-                "id": call_id,
-                "name": "place_order",
-                "ok": result.ok,
-                "summary": _summary("place_order", result),
-                "result": result.data,
-            },
-        }
-    )
+    write = get_stream_writer()
     write({"type": "cart", "data": cart.data})
+    update: dict = {"messages": said, "pending": None}
     if result.ok:
         write({"type": "order", "data": result.data})
         said.append(AIMessage(prompts.placed_message(result.data)))
+        update["stated_limit"] = None  # that request is done
     else:
         said.append(AIMessage(prompts.failed_message(result.data)))
-    return Command(goto=END, update={"messages": said, "pending": None})
+    return Command(goto=END, update=update)
+
+
+async def cancel_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
+    """The LLM asked to cancel an order: only the user's yes makes graph code do it."""
+    order = state["pending_cancel"]
+    said: list[AnyMessage] = []
+    question = prompts.cancel_question(order)
+    kind = _ask({"kind": "cancel_order", "order": order, "question": question}, said, cancel=True)
+    if kind == "no":
+        said.append(AIMessage(prompts.KEPT))
+        return Command(goto=END, update={"messages": said, "pending_cancel": None})
+    if kind == "other":
+        return Command(goto="agent", update={"messages": said, "pending_cancel": None})
+    result = await _app_call(runtime.context, "cancel_order", {"order_id": order["order_id"]})
+    said.append(AIMessage(prompts.cancelled_message(result.data)))
+    return Command(goto=END, update={"messages": said, "pending_cancel": None})
 
 
 def build_graph(checkpointer):
@@ -349,8 +478,9 @@ def build_graph(checkpointer):
     graph.add_node("load_context", load_context, destinations=("ask", "agent"))
     graph.add_node("ask", ask)
     graph.add_node("agent", agent, destinations=("tools", END))
-    graph.add_node("tools", tools, destinations=("agent", "confirm_gate", END))
+    graph.add_node("tools", tools, destinations=("agent", "confirm_gate", "cancel_gate", END))
     graph.add_node("confirm_gate", confirm_gate, destinations=("agent", END))
+    graph.add_node("cancel_gate", cancel_gate, destinations=("agent", END))
     graph.add_edge(START, "load_context")
     graph.add_edge("ask", END)
     return graph.compile(checkpointer=checkpointer)

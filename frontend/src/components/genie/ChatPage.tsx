@@ -1,4 +1,4 @@
-import { MessageSquarePlus, SendHorizontal, Sparkles } from 'lucide-react'
+import { MessageSquarePlus, Repeat2, SendHorizontal, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { api, streamChat } from '@/api'
@@ -7,7 +7,16 @@ import { OrderHistory, OrderPanel } from '@/components/genie/OrderPanel'
 import { ConfirmCard, OptionCards, OrderCard, ToolTrace, rupees } from '@/components/genie/cards'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import type { Cart, DishOption, Entry, Pending, Profile, ThreadSummary, Tracking } from '@/types'
+import type {
+  Cart,
+  DishOption,
+  Entry,
+  Pending,
+  Profile,
+  ThreadSummary,
+  Tracking,
+  Usual,
+} from '@/types'
 
 type Assistant = Extract<Entry, { role: 'assistant' }>
 
@@ -30,6 +39,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [orderRefresh, setOrderRefresh] = useState(0)
   const [orders, setOrders] = useState<Tracking[]>([])
   const [threads, setThreads] = useState<ThreadSummary[]>([])
+  const [usual, setUsual] = useState<Usual | null>(null)
   const [busy, setBusy] = useState(false)
   const [input, setInput] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
@@ -62,9 +72,12 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
     loadThreads()
   }, [])
 
-  // Order history: on load and whenever an order is placed, tracked or cancelled.
+  // Order history and "your usual" (G2): on load and whenever an order is placed or cancelled.
   useEffect(() => {
     api<Tracking[]>('/api/orders').then(setOrders).catch(() => {})
+    api<{ usual: Usual | null }>('/api/memory')
+      .then((m) => setUsual(m.usual))
+      .catch(() => {})
   }, [orderRefresh])
 
   useEffect(() => {
@@ -187,6 +200,23 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                   {me.avoid.length ? ` · avoiding ${me.avoid.join(', ')}` : ''}
                   {me.default_budget ? ` · budget ${rupees(me.default_budget)}` : ''} · {me.city}
                 </p>
+                {usual?.restaurant_open && (
+                  <div>
+                    <Button
+                      onClick={() =>
+                        send(
+                          `Order my usual: ${usual.qty} x ${usual.name} (${usual.dish_id}) from ${usual.restaurant_name}`,
+                          undefined,
+                          usual.kind === 'usual' ? 'My usual, please' : 'Same as last time, please',
+                        )
+                      }
+                    >
+                      <Repeat2 />
+                      {usual.kind === 'usual' ? 'Your usual' : 'Order again'}: {usual.qty} ×{' '}
+                      {usual.name} from {usual.restaurant_name}
+                    </Button>
+                  </div>
+                )}
                 <div className="flex flex-wrap justify-center gap-2 pt-2">
                   {EXAMPLES.map((e) => (
                     <Button key={e} variant="outline" size="sm" onClick={() => send(e)}>
@@ -215,8 +245,12 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                     <ConfirmCard
                       pending={e.pending}
                       active={!busy && pending === e.pending}
-                      onConfirm={() => send('', 'confirm', 'Confirm')}
-                      onCancel={() => send('', 'cancel', 'Cancel')}
+                      onConfirm={() =>
+                        send('', 'confirm', e.pending?.kind === 'cancel_order' ? 'Yes, cancel it' : 'Confirm')
+                      }
+                      onCancel={() =>
+                        send('', 'cancel', e.pending?.kind === 'cancel_order' ? 'Keep my order' : 'Cancel')
+                      }
                       onEdit={() => {
                         setInput('')
                         inputRef.current?.focus()

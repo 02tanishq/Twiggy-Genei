@@ -28,15 +28,17 @@ def _providers() -> list[BaseChatModel]:
     if settings.gemini_api_key:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        models.append(
-            ChatGoogleGenerativeAI(
-                model=settings.gemini_model,
-                google_api_key=settings.gemini_api_key,
-                temperature=0.2,
-                max_retries=2,
-                timeout=settings.llm_timeout_seconds,
+        names = [settings.gemini_model, settings.gemini_fallback_model]
+        for name in dict.fromkeys(n for n in names if n):  # each model has its own free quota
+            models.append(
+                ChatGoogleGenerativeAI(
+                    model=name,
+                    google_api_key=settings.gemini_api_key,
+                    temperature=0.2,
+                    max_retries=settings.llm_retries,
+                    timeout=settings.llm_timeout_seconds,
+                )
             )
-        )
     if settings.groq_api_key:
         from langchain_groq import ChatGroq
 
@@ -45,7 +47,7 @@ def _providers() -> list[BaseChatModel]:
                 model=settings.groq_model,
                 api_key=settings.groq_api_key,
                 temperature=0.2,
-                max_retries=2,
+                max_retries=settings.llm_retries,
                 timeout=settings.llm_timeout_seconds,
             )
         )

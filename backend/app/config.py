@@ -20,9 +20,19 @@ class Settings(BaseSettings):
     # Genie's LLM (the MCP server needs none). Gemini first, Groq as the fallback.
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.5-flash-lite"  # newer Flash models 503 often on the free tier
+    # A second Gemini model has its own free quota (15 requests a minute each); empty = none.
+    gemini_fallback_model: str | None = "gemini-3.1-flash-lite"
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-120b"
-    llm_timeout_seconds: float = 30
+    llm_timeout_seconds: float = 20  # per LLM request
+    llm_retries: int = 1  # per provider, before falling back to the next one
+    track_poll_seconds: float = 5  # live order tracking: how often the stream re-reads
+    chat_deadline_seconds: float = 90
+
+    # Optional LangSmith tracing of Genie (prompts, tool calls, tokens). Off without a key.
+    langsmith_tracing: bool = False
+    langsmith_api_key: str | None = None
+    langsmith_project: str = "twiggy-genie"  # a whole chat message, all LLM and tool calls included
 
     @property
     def sqlalchemy_url(self) -> str:

@@ -69,29 +69,63 @@ def should_ask(text: str, vocab: frozenset[str], has_context: bool) -> bool:
     return True
 
 
+# Explicit approval. OK_WORDS count as yes at the first confirmation only; SOFT words never place
+# an order on their own ("sounds good" gets "just to be sure: place it?").
 YES = {
-    "yes", "yeah", "yep", "yup", "ya", "haan", "han", "ha", "ok", "okay", "sure", "confirm",
-    "confirmed", "proceed", "place", "order", "go", "absolutely", "theek", "thik", "perfect",
-    "great", "fine", "done", "good",
+    "yes", "yeah", "yep", "yup", "ya", "haan", "han", "ha", "confirm", "confirmed", "proceed",
+    "place", "order", "go", "absolutely", "theek", "thik",
 }  # fmt: skip
+OK_WORDS = {"ok", "okay", "sure"}
+SOFT = {"good", "great", "perfect", "fine", "done", "nice", "cool"}
 NO = {"no", "nope", "nah", "cancel", "stop", "dont", "nahi", "nahin", "mat", "not", "never"}
 FILLER = {
     "please", "pls", "it", "the", "ahead", "do", "hai", "ji", "kar", "karo", "now", "that",
-    "this", "sounds", "and", "t",
+    "this", "sounds", "and", "t", "my", "looks",
 }  # fmt: skip
 
 
-def classify_reply(text: str) -> str:
-    """'yes', 'no' or 'other' for a reply to a confirmation.
+def classify_reply(text: str, strict: bool = False) -> str:
+    """'yes', 'soft', 'no' or 'other' for a reply to a confirmation.
 
-    Strict on purpose: only a reply made of yes-words counts as yes. "yes but make it 2" and
-    "hmm ok maybe" are 'other' and go back to Genie, which shows the preview again.
+    Only a reply made of approval words counts. 'soft' ("sounds good", or "ok" when strict, as
+    for the extra question above Rs 2,000) is asked again rather than taken as a yes. "yes but
+    make it 2" and "hmm ok maybe" are 'other' and go back to Genie.
     """
     words = _words(text)
     if not words:
         return "other"
-    if all(w in YES | FILLER for w in words) and any(w in YES for w in words):
-        return "yes"
+    approving = YES | OK_WORDS | SOFT
+    if all(w in approving | FILLER for w in words) and any(w in approving for w in words):
+        explicit = YES if strict else YES | OK_WORDS
+        return "yes" if any(w in explicit for w in words) else "soft"
     if all(w in NO | FILLER for w in words) and any(w in NO for w in words):
         return "no"
     return "other"
+
+
+KEEP = {"no", "nope", "nah", "dont", "keep", "not", "nahi", "nahin", "mat", "stop", "wait"}
+
+
+def classify_cancel_reply(text: str) -> str:
+    """Reply to "Cancel this order?": here "cancel" means yes. Anything unclear is 'other'."""
+    words = _words(text)
+    if set(words) & KEEP:
+        return "no" if all(w in KEEP | FILLER | {"order", "keep"} for w in words) else "other"
+    yes = YES | OK_WORDS | {"cancel", "cancelled"}
+    if words and all(w in yes | FILLER for w in words):
+        return "yes"
+    return "other"
+
+
+# A limit the user states for this request: "under 300", "below Rs 250", "200 ke andar". Not
+# "within 30 minutes" (a time) and not a bare price.
+_LIMIT = re.compile(
+    r"(?:under|below|within|less than|upto|up to|max(?:imum)?|budget(?: of| is)?)\s*"
+    r"(?:₹|rs\.?|inr)?\s*(\d{2,5})\b(?!\s*(?:min|mins|minutes?|hrs?|hours?|km))"
+    r"|(\d{2,5})\s*(?:₹|rs\.?|rupees?)?\s*(?:ke andar|tak|se kam)"
+)
+
+
+def stated_budget(text: str) -> int | None:
+    match = _LIMIT.search(text.lower())
+    return int(match.group(1) or match.group(2)) if match else None

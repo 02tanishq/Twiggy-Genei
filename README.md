@@ -84,10 +84,16 @@ Codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `AVOID
 Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGraph agent that orders through the **same `/mcp` tools** as any other client, using your token, so every guardrail applies to it too.
 
 - **Asks or acts by rule** ([intent.py](backend/app/agent/intent.py)): a specific dish goes straight to the cart and a preview; an open-ended request ("something healthy and cheap") shows up to 3 safe option cards and adds nothing until you pick; a message with nothing to act on ("something nice") gets one clarifying question.
-- **Never orders on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order, and above ₹2,000 or over your budget it asks once more. "yes but make it two" is treated as an edit, not a yes.
+- **Never orders or cancels on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order. "Sounds good" is asked again, and "yes but make it two" is treated as an edit. Above ₹2,000, over your budget, or over a limit you stated ("under 300"), it asks once more and needs a clear yes. Cancelling an order also needs your yes on a "Cancel this order?" card.
 - **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order panel tracks status on a timeline.
 - **Nothing gets lost:** past chats are listed on the left (reopen any of them) and every order you placed is listed under the cart.
 - **LLM:** Gemini Flash, falling back to Groq. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY` (both free). Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM.
+
+## Known limitations
+
+- **Allergens beyond the 7 in the dataset.** Dishes only tag dairy, egg, gluten, peanut, shellfish, soy and tree nut, and have no ingredient lists. Those 7 are guaranteed. "Other foods to avoid" in the profile is matched against dish names only, so it's labelled best effort, and Genie tells users to check with the restaurant.
+- **Web login token in `localStorage`.** Simple and fine for this app (React escapes all text, nothing renders raw HTML, no third-party scripts), but a production app would use HTTP-only cookies with CSRF protection. MCP clients use bearer tokens either way.
+- **Long chats.** Genie sends the last 30 messages to the LLM. The cart, latest order and profile are added fresh every turn, so nothing important is lost.
 
 ## Run locally
 

@@ -1,7 +1,5 @@
 import { CheckCircle2, ChevronRight, Loader2, ShieldCheck, Wrench, XCircle } from 'lucide-react'
-import { useEffect, useState } from 'react'
-
-import { api } from '@/api'
+import { DONE, useOrderTracking } from '@/components/genie/useOrderTracking'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
@@ -126,6 +124,26 @@ export function ConfirmCard({
   onCancel: () => void
   onEdit: () => void
 }) {
+  if (pending.kind === 'cancel_order') {
+    return (
+      <Card size="sm" className="border-destructive/40">
+        <CardContent className="grid gap-2">
+          <p className="text-sm font-medium">{pending.question}</p>
+          <p className="text-xs text-muted-foreground">Cancelling can't be undone.</p>
+        </CardContent>
+        {active && (
+          <CardFooter className="gap-2">
+            <Button size="sm" variant="destructive" onClick={onConfirm}>
+              Yes, cancel it
+            </Button>
+            <Button size="sm" variant="outline" onClick={onCancel}>
+              Keep my order
+            </Button>
+          </CardFooter>
+        )}
+      </Card>
+    )
+  }
   if (pending.kind === 'ack') {
     return (
       <Card size="sm" className="border-amber-300 bg-amber-50/60">
@@ -158,6 +176,7 @@ export function ConfirmCard({
         <p className="text-xs text-muted-foreground">
           Arrives in about {p.eta_minutes} min · {p.delivery_address}
         </p>
+        {pending.question && <p className="text-sm font-medium">{pending.question}</p>}
         {p.warnings.map((w) => (
           <p key={w} className="text-xs text-amber-700">
             ⚠ {w}
@@ -183,31 +202,37 @@ export function ConfirmCard({
   )
 }
 
-const DONE = ['DELIVERED', 'CANCELLED']
+const STEPS = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']
 
-/** G3 (light): polls the computed status until the order is delivered or cancelled. */
+/** G3: the tracking card in the chat, updated live by the order's event stream. */
 export function OrderCard({ order }: { order: Order }) {
-  const [live, setLive] = useState(order)
-  useEffect(() => {
-    if (DONE.includes(live.status)) return
-    const t = setInterval(
-      () => api<Order>(`/api/orders/${order.order_id}`).then(setLive).catch(() => {}),
-      15000,
-    )
-    return () => clearInterval(t)
-  }, [order.order_id, live.status])
+  const live = useOrderTracking(order.order_id)
+  const status = live?.status ?? order.status
+  const step = STEPS.indexOf(status)
+  const cancelled = status === 'CANCELLED'
   return (
-    <Card size="sm" className="border-green-300 bg-green-50/60">
-      <CardContent className="grid gap-1 text-sm">
-        <div className="flex items-center justify-between">
-          <span className="font-medium">{live.restaurant_name}</span>
-          <Badge>{live.status.replaceAll('_', ' ')}</Badge>
+    <Card size="sm" className={cancelled ? 'border-destructive/40' : 'border-green-300 bg-green-50/60'}>
+      <CardContent className="grid gap-2 text-sm">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium">{order.restaurant_name}</span>
+          <Badge variant={cancelled ? 'destructive' : 'default'}>{status.replaceAll('_', ' ')}</Badge>
         </div>
+        {!cancelled && (
+          <div className="grid grid-cols-5 gap-1" aria-label={`Order status: ${status}`}>
+            {STEPS.map((s, i) => (
+              <div key={s} className="grid gap-1">
+                <div className={`h-1.5 rounded-full ${i <= step ? 'bg-primary' : 'bg-muted-foreground/20'}`} />
+                <span className="truncate text-[10px] text-muted-foreground">
+                  {s.replaceAll('_', ' ').toLowerCase()}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
         <span className="text-xs text-muted-foreground">
-          {rupees(live.total)} · order {live.order_id.slice(0, 8)}
-          {live.eta_remaining_minutes !== undefined && !DONE.includes(live.status)
-            ? ` · ${live.eta_remaining_minutes} min left`
-            : !DONE.includes(live.status) && ` · about ${live.eta_minutes} min`}
+          {rupees(order.total)} · order {order.order_id.slice(0, 8)}
+          {!DONE.includes(status) &&
+            ` · ${live ? live.eta_remaining_minutes : order.eta_minutes} min left`}
         </span>
       </CardContent>
     </Card>

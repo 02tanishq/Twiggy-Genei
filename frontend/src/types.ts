@@ -42,9 +42,15 @@ export type Preview = {
 }
 
 // What the graph is waiting for (an interrupt): the preview, or one extra ack question.
+// `question` on a confirm card: asked again after a soft reply ("sounds good").
 export type Pending =
-  | { kind: 'confirm'; preview: Preview }
+  | { kind: 'confirm'; preview: Preview; question?: string }
   | { kind: 'ack'; ack: string; question: string }
+  | {
+      kind: 'cancel_order'
+      question: string
+      order: { order_id: string; restaurant_name: string; items: LineItem[]; total: number }
+    }
 
 export type DishOption = {
   dish_id: string
@@ -103,6 +109,16 @@ export type Tracking = {
   placed_at: string
   cancellable: boolean
   timeline: { status: string; at: string; reached: boolean }[]
+}
+
+export type Usual = {
+  kind: 'usual' | 'last'
+  dish_id: string
+  name: string
+  qty: number
+  restaurant_name: string
+  restaurant_open: boolean
+  times: number
 }
 
 export type ThreadSummary = { thread_id: string; title: string; updated_at: string }

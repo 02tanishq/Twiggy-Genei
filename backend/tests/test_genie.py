@@ -5,6 +5,7 @@ the confirm gate, acks, place_order only from graph code) without API keys.
 """
 
 import json
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -16,10 +17,17 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import func, select
 
 from app.agent import prompts
-from app.agent.intent import classify_reply, should_ask, vocabulary
+from app.agent.intent import (
+    classify_cancel_reply,
+    classify_reply,
+    should_ask,
+    stated_budget,
+    vocabulary,
+)
 from app.config import settings
 from app.db.models import Order
 from app.main import create_app
+from app.tools.guardrails import _INJECTION_RE
 from tests.conftest import auth
 from tests.test_mcp_traps import find_dish
 
@@ -101,7 +109,7 @@ def orders_of(db, token_client: Chat) -> int:
 
 def test_order_needs_preview_and_a_human_yes(db):
     def add_first_safe_dish(messages):
-        dish = last_result(messages)["restaurants"][0]["matching_safe_dishes"][0]["dish_id"]
+        dish = last_result(messages)["restaurants"][0]["dishes"][0]["dish_id"]
         return AIMessage(
             content="Adding it.",
             tool_calls=[
@@ -312,3 +320,160 @@ def test_ask_or_act_matches_every_sample_intent(db):
 )
 def test_classify_reply(text, kind):
     assert classify_reply(text) == kind
+
+
+# ---------- explicit approval, limits stated in the chat, cancel gate, deadline ----------
+
+
+def test_soft_approval_is_asked_again(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        chat.say("one paneer roll please")
+        (again,) = kinds(chat.say("sounds good"), "confirm")
+        assert again["kind"] == "confirm" and again["question"] == prompts.SOFT_YES
+        assert orders_of(db, chat) == 0
+        assert kinds(chat.say("yes"), "order")
+
+
+def test_extra_questions_need_an_explicit_yes(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price > 110)
+    with genie(call("add_to_cart", dish_id=dish.id, qty=20), call("preview_order")) as (chat, _):
+        chat.say("20 paneer rolls for the office")
+        assert kinds(chat.say("ok"), "confirm")[0]["ack"] == "HIGH_VALUE"  # ok is fine at first
+        (again,) = kinds(chat.say("ok"), "confirm")  # ...but not for a ₹2,000+ order
+        assert again["ack"] == "HIGH_VALUE" and again["question"].startswith(prompts.SOFT_YES)
+        assert orders_of(db, chat) == 0
+        assert kinds(chat.say("haan"), "order")
+
+
+def test_limit_stated_in_chat_is_checked_on_the_total(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price > 100)
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        (confirm,) = kinds(chat.say("a paneer roll under 100"), "confirm")
+        assert "above the ₹100 you asked for" in " ".join(confirm["preview"]["warnings"])
+        (ack,) = kinds(chat.say("yes"), "confirm")
+        assert ack["ack"] == "OVER_LIMIT" and "₹100 you asked for" in ack["question"]
+        events = chat.say("yes")
+        place = next(c for c in kinds(events, "tool_call") if c["name"] == "place_order")
+        assert place["args"]["acks"] == []  # Genie's own check; the server never sees it
+        assert kinds(events, "order")
+
+
+def test_total_within_the_stated_limit_needs_no_extra_question(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg" and d.price < 500)
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        chat.say("a paneer roll under 500, arriving within 30 minutes")
+        assert kinds(chat.say("yes"), "order")
+
+
+@pytest.mark.parametrize("reply", ["cancel it", "yes", "haan"])
+def test_cancelling_needs_the_users_yes(db, reply):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, model):
+        chat.say("one paneer roll please")
+        (order,) = kinds(chat.say("yes"), "order")
+        model.steps.append(call("cancel_order", order_id=order["order_id"]))
+        track = f"/api/orders/{order['order_id']}"
+
+        events = chat.say("cancel my order")
+        (ask,) = kinds(events, "confirm")
+        assert ask["kind"] == "cancel_order" and ask["order"]["order_id"] == order["order_id"]
+        asked = next(r for r in kinds(events, "tool_result") if r["name"] == "cancel_order")
+        assert asked["summary"] == "waiting for the user's yes"
+        assert chat.client.get(track, headers=auth(chat.token)).json()["status"] != "CANCELLED"
+
+        events = chat.say(reply)  # at this card, "cancel it" means yes
+        (done,) = [c for c in kinds(events, "tool_call") if c["name"] == "cancel_order"]
+        assert done["by"] == "app"
+        assert chat.client.get(track, headers=auth(chat.token)).json()["status"] == "CANCELLED"
+
+
+def test_keeping_the_order_cancels_nothing(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, model):
+        chat.say("one paneer roll please")
+        (order,) = kinds(chat.say("yes"), "order")
+        model.steps.append(call("cancel_order", order_id=order["order_id"]))
+        chat.say("cancel my order")
+        events = chat.say(action="cancel")  # the "Keep order" button
+        assert prompts.KEPT in "".join(t["text"] for t in kinds(events, "token"))
+        status = chat.client.get(f"/api/orders/{order['order_id']}", headers=auth(chat.token))
+        assert status.json()["status"] != "CANCELLED"
+
+
+def test_slow_model_hits_the_deadline(monkeypatch):
+    monkeypatch.setattr(settings, "chat_deadline_seconds", 0.3)
+
+    def slow(messages):
+        time.sleep(1.2)
+        return AIMessage("too late")
+
+    with genie(slow) as (chat, _):
+        body = {"message": "a paneer roll please", "thread_id": "slow1"}
+        r = chat.client.post("/api/chat", json=body, headers=auth(chat.token))
+        events = parse_sse(r.text)
+        assert kinds(events, "error") == [{"message": prompts.SLOW}]
+        assert events[-1][0] == "done"
+
+
+@pytest.mark.parametrize(
+    ("text", "strict", "kind"),
+    [
+        ("sounds good", False, "soft"),
+        ("great", False, "soft"),
+        ("ok", False, "yes"),
+        ("ok", True, "soft"),
+        ("yes", True, "yes"),
+        ("haan theek hai", True, "yes"),
+    ],
+)
+def test_explicit_approval(text, strict, kind):
+    assert classify_reply(text, strict) == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("cancel it", "yes"),
+        ("yes", "yes"),
+        ("keep it", "no"),
+        ("no", "no"),
+        ("what's the ETA", "other"),
+    ],
+)
+def test_cancel_reply(text, kind):
+    assert classify_cancel_reply(text) == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "limit"),
+    [
+        ("order something spicy under 300 that arrives in 30 minutes", 300),
+        ("arriving within 30 minutes", None),
+        ("kuch spicy chahiye 200 ke andar", 200),
+        ("below Rs 250 please", 250),
+        ("chicken biryani for two", None),
+    ],
+)
+def test_stated_budget(text, limit):
+    assert stated_budget(text) == limit
+
+
+def test_llm_sees_compact_results_without_descriptions(db):
+    """Descriptions (untrusted) never reach the LLM, and old search results are shortened."""
+
+    def check_first(messages):
+        results = [m.content for m in messages if isinstance(m, ToolMessage)]
+        assert results and all('"description"' not in r for r in results)
+        assert all(not _INJECTION_RE.search(r) for r in results)
+        return AIMessage("Here are some dosas.")
+
+    def check_later(messages):
+        earlier = [m.content for m in messages if isinstance(m, ToolMessage)]
+        assert earlier[0].startswith("[earlier result, shortened:")
+        return AIMessage("Sure.")
+
+    steps = (call("search_restaurants", query="dosa junction"), check_first, check_later)
+    with genie(*steps) as (chat, _):
+        chat.say("dosa from dosa junction")
+        chat.say("something else then")

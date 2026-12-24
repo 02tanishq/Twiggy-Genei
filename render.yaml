@@ -16,3 +16,7 @@ services:
         sync: false
       - key: GROQ_API_KEY # fallback LLM (console.groq.com)
         sync: false
+      - key: LANGSMITH_TRACING # optional: "true" (with the key below) for Genie traces in LangSmith
+        sync: false
+      - key: LANGSMITH_API_KEY
+        sync: false

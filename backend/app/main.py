@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -10,11 +11,20 @@ from app.agent.checkpoint import open_checkpointer
 from app.agent.graph import build_graph
 from app.agent.llm import ModelFactory, chat_model
 from app.api import auth, chat, health
+from app.config import settings
 from app.mcp_server import McpBearerAuth, build_mcp
 from app.tools.errors import TwiggyError
 
 logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("genie").setLevel(logging.INFO)  # LLM calls, token counts, failures
+
+# LangChain reads LangSmith settings from the process environment, not from our .env loader.
+# Traces hold prompts and tool calls; the bearer token stays in the runtime context, which
+# isn't traced.
+if settings.langsmith_tracing and settings.langsmith_api_key:
+    os.environ.setdefault("LANGSMITH_TRACING", "true")
+    os.environ.setdefault("LANGSMITH_API_KEY", settings.langsmith_api_key)
+    os.environ.setdefault("LANGSMITH_PROJECT", settings.langsmith_project)
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"  # the built frontend (Docker)
 

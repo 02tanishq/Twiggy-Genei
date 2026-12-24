@@ -22,8 +22,8 @@ jobs:
         with:
           python-version: "3.11"
       - run: uv sync --frozen
-      - run: uv run ruff check backend
-      - run: uv run ruff format --check backend
+      - run: uv run ruff check backend evals
+      - run: uv run ruff format --check backend evals
       - name: Tests on SQLite
         run: uv run pytest -q
       - name: Tests on Postgres

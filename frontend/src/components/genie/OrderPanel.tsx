@@ -1,39 +1,17 @@
 import { Bike } from 'lucide-react'
-import { useEffect, useState } from 'react'
-
-import { api } from '@/api'
 import { rupees } from '@/components/genie/cards'
+import { DONE, useOrderTracking } from '@/components/genie/useOrderTracking'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import type { Tracking } from '@/types'
 
-const DONE = ['DELIVERED', 'CANCELLED']
 const label = (s: string) => s.replaceAll('_', ' ').toLowerCase()
 const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
-/** The latest order with its timeline (G3). Status is computed from timestamps on the server,
- * so a poll every 15 s is cheap; it stops once the order is delivered or cancelled. */
+/** The selected order with its timeline, updated live (G3). */
 export function OrderPanel({ orderId, refreshKey }: { orderId: string; refreshKey: number }) {
-  const [t, setT] = useState<Tracking | null>(null)
-
-  useEffect(() => {
-    let stop = false
-    let timer: ReturnType<typeof setTimeout>
-    const load = () =>
-      api<Tracking>(`/api/orders/${orderId}`)
-        .then((next) => {
-          if (stop) return
-          setT(next)
-          if (!DONE.includes(next.status)) timer = setTimeout(load, 15000)
-        })
-        .catch(() => {})
-    load()
-    return () => {
-      stop = true
-      clearTimeout(timer)
-    }
-  }, [orderId, refreshKey])
+  const t = useOrderTracking(orderId, refreshKey)
 
   if (!t) return null
   return (
