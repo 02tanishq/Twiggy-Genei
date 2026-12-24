@@ -92,7 +92,7 @@ Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGr
 - **Hinglish:** "kuch meetha chahiye 200 tak" works. Genie replies in Hinglish, the app's own messages switch too ("Order ho gaya!"), and "haan" or "nahi" answer the confirmation cards.
 - **Voice:** a mic button sends what you say (saying "yes" at a card works), and a speaker toggle reads replies aloud. This uses the browser's Web Speech API (Chrome, Edge, Safari).
 - **Time of day:** Genie knows whether it's breakfast, lunch, snack, dinner or late-night time in India and leans that way for open-ended requests. The example buttons change with the time too.
-- **LLM:** Gemini Flash-Lite, then a second Gemini model, then Groq, each on its free tier. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY`. Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM. Optional LangSmith tracing: `LANGSMITH_TRACING=true` with `LANGSMITH_API_KEY`.
+- **LLM:** four free-tier models tried in order: Gemini Flash-Lite, a second Gemini model, then Groq's gpt-oss-120b and gpt-oss-20b. Each has its own quota, a model that runs out is skipped for a while, and every failure is logged. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY`. Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM. Optional LangSmith tracing: `LANGSMITH_TRACING=true` with `LANGSMITH_API_KEY`.
 
 ## Evals
 
