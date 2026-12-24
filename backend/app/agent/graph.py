@@ -17,9 +17,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.config import get_stream_writer
@@ -43,7 +41,6 @@ log = logging.getLogger("genie")
 MAX_LLM_CALLS = 8  # per user message: stops runaway tool loops
 HISTORY = 30  # messages sent to the LLM
 CART_TOOLS = {"add_to_cart", "update_cart_item", "replace_cart_item", "clear_cart", "view_cart"}
-IST = ZoneInfo("Asia/Kolkata")
 PICK_FIRST = (
     "The user sees these as cards. Add nothing to the cart until their reply names one (a dish, "
     "a restaurant or 'the first one'). If it doesn't (e.g. 'make it three'), ask which one."
@@ -107,7 +104,7 @@ def _recent(messages: list[AnyMessage]) -> list[AnyMessage]:
 
 
 def _snapshot(user_id: str) -> dict:
-    """Profile, cart, latest order and the ask-or-act vocabulary (read-only)."""
+    """Profile, cart, latest order, the time and weather, and the ask-or-act vocabulary."""
     with SessionLocal() as db:
         user = db.get(User, uuid.UUID(user_id))
         cart = handlers.view_cart(db, user).model_dump(mode="json")
@@ -124,6 +121,7 @@ def _snapshot(user_id: str) -> dict:
             "cart": cart,
             "order": order,
             "memory": memory.preferences(db, user),
+            "moment": suggestions.moment(db, user.city, user.default_budget),
             "vocab": intent.vocabulary(db),
         }
 
@@ -350,8 +348,6 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     has_context = has_context or found.model_copy(update={"quantity": None}) != RequestConstraints()
     ask = intent.should_ask(text, snap["vocab"], has_context)
     lang = intent.reply_language(text, state.get("lang", "en"))  # in code, not by the LLM
-    meal, fits = suggestions.meal_now()
-    now = f"{datetime.now(IST):%a %H:%M} IST, {meal} time: {fits}"
     profile = snap["profile"]
     constraints = _absorb(state, text)
     request = constraints.for_profile(profile["diet"], profile["allergens"])
@@ -361,7 +357,13 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
         goto="pick" if picked else ("ask" if ask else "agent"),
         update={
             "context": prompts.context(
-                profile, snap["cart"], snap["order"], now, snap["memory"], lang, request.describe()
+                profile,
+                snap["cart"],
+                snap["order"],
+                snap["moment"].line(),
+                snap["memory"],
+                lang,
+                request.describe(),
             ),
             "budget": profile["default_budget"],
             "constraints": constraints.model_dump(),

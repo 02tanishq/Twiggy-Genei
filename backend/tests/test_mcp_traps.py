@@ -82,6 +82,15 @@ async def test_tools_are_listed_with_typed_schemas(live_url):
     assert all(tools[name].output_schema for name in REQUIRED_TOOLS)
 
 
+async def test_meal_context_is_for_the_users_city_and_changes_nothing(live_url):
+    async with user(live_url, city="Chennai") as t:
+        now = await t.ok("get_meal_context")
+        assert (await t.ok("view_cart"))["items"] == []
+    assert now["city"] == "Chennai"
+    assert now["meal"] in {"breakfast", "lunch", "evening snack", "dinner", "late-night"}
+    assert now["feel"] in {"cold", "hot", "rainy", "mild"} and now["example"]
+
+
 async def test_happy_path_full_order(live_url):
     async with user(live_url, diet="veg", allergens=["peanut"], city="Pune") as t:
         found = await t.ok("search_restaurants", query="biryani")

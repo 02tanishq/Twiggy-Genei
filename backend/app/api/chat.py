@@ -27,7 +27,7 @@ from app.auth.jwt import bearer_token, decode_token
 from app.config import settings
 from app.db.models import ChatThread, User, as_utc, utcnow
 from app.db.session import SessionLocal
-from app.services import memory
+from app.services import memory, suggestions
 from app.tools import handlers
 from app.tools.errors import TwiggyError
 from app.tools.schemas import CartView, OrderTracking
@@ -207,6 +207,12 @@ def chat_threads(user: CurrentUser, db: DbSession) -> list[ThreadSummary]:
 def get_memory(user: CurrentUser, db: DbSession) -> dict:
     """What the user usually orders (G2): the web app offers it as "Your usual" on a new chat."""
     return {"usual": memory.preferences(db, user)}
+
+
+@router.get("/now", response_model=suggestions.Moment)
+def get_now(user: CurrentUser, db: DbSession) -> suggestions.Moment:
+    """The meal, season and weather in the user's city, for the new-chat screen."""
+    return suggestions.moment(db, user.city, user.default_budget)
 
 
 @router.get("/cart", response_model=CartView)

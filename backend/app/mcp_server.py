@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.auth.jwt import bearer_token, decode_token, user_from_token
 from app.db.models import User
 from app.db.session import SessionLocal
+from app.services import suggestions
 from app.tools import handlers
 from app.tools.errors import TwiggyError
 from app.tools.schemas import (
@@ -103,6 +104,17 @@ def build_mcp() -> MCPServer:
                 allergens=user.allergens,
                 default_budget=user.default_budget,
             )
+
+    @tool(
+        description="What fits right now in the user's city: the time, the meal (breakfast, "
+        "lunch, evening snack, dinner, late-night), the season and the live weather, with the "
+        "kind of food that suits them. Use it for open-ended requests like 'what should I eat?', "
+        "then search for that. Only a suggestion: the user's words and profile come first.",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    )
+    def get_meal_context(ctx: Context) -> suggestions.Moment:
+        with user_session(ctx) as (db, user):
+            return suggestions.moment(db, user.city, user.default_budget)
 
     @tool(
         description="Find restaurants in the user's city (or another city) with dishes that "

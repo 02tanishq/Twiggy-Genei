@@ -14,6 +14,7 @@ import pytest
 _DB_FILE = Path(tempfile.mkdtemp()) / "test.db"
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{_DB_FILE}"
 os.environ["JWT_SECRET"] = "test-secret-at-least-32-bytes-long-000000"
+os.environ["WEATHER_URL"] = ""  # no network in tests: the season stands in for the weather
 
 import uvicorn  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

@@ -28,9 +28,20 @@ class Settings(BaseSettings):
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-120b"
     groq_fallback_model: str | None = "openai/gpt-oss-20b"  # its own daily quota on Groq
+    # More free models, each with its own quota, tried after the ones above (comma-separated).
+    # Groq extras go between groq_model and groq_fallback_model; Gemini extras come last
+    # because they're slower (7-10 s a call when tested).
+    groq_extra_models: str = "qwen/qwen3.8-27b"
+    gemini_extra_models: str = "gemini-4-hydrogen,gemini-3.5-flash"
+    # Or set the whole order yourself: "gemini:gemini-3.5-flash-lite,groq:openai/gpt-oss-20b,..."
+    llm_chain: str | None = None
     llm_timeout_seconds: float = 20  # per LLM request
-    llm_retries: int = 1  # per provider, before falling back to the next one
+    llm_retries: int = 0  # 0: on a rate limit, move to the next model instead of waiting it out
     track_poll_seconds: float = 5  # live order tracking: how often the stream re-reads
+    # Weather for time-and-weather suggestions: Open-Meteo, free and keyless. Empty turns it off
+    # (the season stands in).
+    weather_url: str = "https://api.open-meteo.com/v1/forecast"
+    weather_timeout_seconds: float = 2
     chat_deadline_seconds: float = 90
 
     # Optional LangSmith tracing of Genie (prompts, tool calls, tokens). Off without a key.

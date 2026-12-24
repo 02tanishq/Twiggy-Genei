@@ -4,7 +4,7 @@ Order food from any AI assistant, over MCP. India AI Open, Round 2, AI Engineer 
 
 Twiggy Genie has three parts: a commerce API (restaurants, menus, carts, orders), a remote **MCP server** at `/mcp`, and **Genie**, a web agent that uses the same MCP tools. Every safety rule (allergens, diet, budget, confirmation before ordering, prompt-injection defence) is enforced in backend code, so it holds for any MCP client. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Status: Day 5 plus a hardening pass.** Everything in the brief is built and deployed: auth and the eval token, the MCP server with its guardrails, Genie (streaming chat, tool trace, live cart, confirmation gates), G1–G3 and the bonus features (Hinglish, voice, time of day). 217 tests pass on SQLite and Postgres, 32 MCP trap tests pass against production, and the evals pass 43/45 intents with 0 allergen or diet violations.
+> **Status: Day 5 plus a hardening pass.** Everything in the brief is built and deployed: auth and the eval token, the MCP server with its guardrails, Genie (streaming chat, tool trace, live cart, confirmation gates), G1–G3 and the bonus features (Hinglish, voice, time-and-weather suggestions). 229 tests pass on SQLite and Postgres, 32 MCP trap tests pass against production, and the evals pass 43/45 intents with 0 allergen or diet violations.
 
 ## Live demo
 
@@ -63,6 +63,7 @@ Every request to `/mcp` needs `Authorization: Bearer <token>`. Without it the se
 | `update_cart_item` | Sets a quantity ("make it two"); `qty=0` removes the dish. Raising a quantity re-checks the dish (open, allergens, diet) |
 | `replace_cart_item` *(optional)* | Swaps one dish for another in one step ("something less spicy instead"): checks the new dish first, keeps the quantity, and changes nothing if it fails |
 | `clear_cart` | Empties the cart |
+| `get_meal_context` *(optional)* | What fits right now in the user's city: the meal, the season and the live weather, with the kind of food that suits them ("what should I eat?"). Read-only |
 | `preview_order` | Checks the cart and returns a `confirmation_id` (10 minutes, single use), total, ETA, address and `required_acks` |
 | `place_order` | Places the previewed order. Needs the `confirmation_id`, plus `acks` (`HIGH_VALUE` above ₹2,000, `OVER_BUDGET` above the profile budget) when the preview asked for them |
 | `track_order` | Status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), timeline, minutes left |
@@ -94,8 +95,8 @@ Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGr
 - **Remembers you (G2):** a new chat offers **"Your usual: 2 × Dal Makhani from …"**, worked out from your past orders, and "my usual" or "same as last time" works in chat.
 - **Hinglish:** "kuch meetha chahiye 200 tak" works. Genie replies in Hinglish, the app's own messages switch too ("Order ho gaya!"), and "haan" or "nahi" answer the confirmation cards.
 - **Voice:** a mic button sends what you say (saying "yes" at a card works), and a speaker toggle reads replies aloud. This uses the browser's Web Speech API (Chrome, Edge, Safari).
-- **Time of day:** Genie knows whether it's breakfast, lunch, snack, dinner or late-night time in India and leans that way for open-ended requests. The example buttons change with the time too.
-- **LLM:** four free-tier models tried in order: Gemini Flash-Lite, a second Gemini model, then Groq's gpt-oss-120b and gpt-oss-20b. Each has its own quota, a model that runs out is skipped for a while, and every failure is logged. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY`. Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM. Optional LangSmith tracing: `LANGSMITH_TRACING=true` with `LANGSMITH_API_KEY`.
+- **Time and weather:** Genie knows the meal (breakfast, lunch, snack, dinner, late night), the season and the live weather in your city, and leans that way for open-ended requests: on a 15°C winter night in Delhi "suggest something" brings dal makhani and aloo paratha, while 25°C Chennai on the same night gets no "warm food" nudge. The new-chat screen shows it ("Dinner time · 15°C and clear in Delhi · winter") with a matching first suggestion. Weather comes from Open-Meteo (free, no key), looked up at the centre of the city's restaurants in the dataset, so nothing about the user is sent; it's cached for 30 minutes, and if it's down the season stands in.
+- **LLM:** seven free-tier models tried in order, fast ones first: Gemini 3.5 and 3.1 Flash-Lite, Groq gpt-oss-120b, qwen3.8-27b and gpt-oss-20b, then Gemini 4 Hydrogen and 3.5 Flash. Each has its own quota; a model that hits a limit is skipped for a while and the next one answers straight away (no waiting out retries), and every failure is logged. Set the order with `LLM_CHAIN`. Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM. Optional LangSmith tracing: `LANGSMITH_TRACING=true` with `LANGSMITH_API_KEY`.
 
 ## Evals
 
@@ -178,7 +179,7 @@ The trap suite drives the live `/mcp` with the official MCP client, like the hid
 - **Retried cart additions aren't idempotent.** A network retry of `add_to_cart` could add a dish twice; the preview always shows the exact cart before anything is ordered, and orders themselves are single-use per confirmation.
 - **Long chats.** Genie sends the last 30 messages to the LLM. The cart, latest order and profile are added fresh every turn, so nothing important is lost.
 - **Free LLM tiers.** Gemini allows 15 requests a minute per model and Groq 8,000 tokens a minute. Heavy bursts (like the eval at concurrency 2) occasionally exhaust all three for a moment; Genie then says so plainly, and MCP is unaffected.
-- **Time of day** uses general Indian meal habits: the dataset has no meal tags, so search ranking itself doesn't change with the hour.
+- **Time and weather** use general Indian food habits: the dataset has no meal or weather tags, so search ranking itself doesn't change; it's a hint to the LLM, not a filter. The weakest fallback model sometimes adds a filter of its own (seen once: a 30-minute limit late at night).
 - **Voice** needs a browser with the Web Speech API (Chrome, Edge, Safari; not Firefox). Recognition uses Indian English, which handles romanised Hinglish reasonably but not Devanagari.
 - **Free hosting.** Render's free instance sleeps after 15 idle minutes (a keep-alive ping prevents it) and has little CPU, so conversations are slower live (p50 about 39 s for a whole multi-turn conversation) than locally.
 

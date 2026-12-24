@@ -121,4 +121,16 @@ export type Usual = {
   times: number
 }
 
+/** Now in the user's city (GET /api/now): meal, season and live weather. */
+export type Moment = {
+  meal: string
+  season: string
+  city: string
+  temp_c: number | null
+  sky: string | null
+  feel: 'cold' | 'hot' | 'rainy' | 'mild'
+  headline: string
+  example: string
+}
+
 export type ThreadSummary = { thread_id: string; title: string; updated_at: string }

@@ -5,9 +5,11 @@ the confirm gate, acks, place_order only from graph code) without API keys.
 """
 
 import json
+import re
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,6 +31,7 @@ from app.agent.intent import (
 from app.config import settings
 from app.db.models import Order
 from app.main import create_app
+from app.services import suggestions
 from app.tools.guardrails import _INJECTION_RE
 from tests.conftest import auth
 from tests.test_mcp_traps import find_dish
@@ -824,3 +827,33 @@ def test_done_event_reports_timings(db):
     usage = done["usage"]
     assert usage["total_ms"] >= 0 and usage["first_token_ms"] is not None
     assert "llm_ms" in usage and usage["by_model"]
+
+
+def test_genie_gets_time_and_weather_in_its_prompt_but_not_the_tool(db):
+    seen = {}
+
+    def reply(messages):
+        seen["system"] = messages[0].content
+        return AIMessage("It's a cold night, so here's something warm.")
+
+    model = Scripted(steps=[reply])
+    offered = []
+    factory = lambda tools: offered.append(json.dumps(tools)) or model  # noqa: E731
+    with TestClient(create_app(model_factory=factory)) as client:
+        token = client.post("/api/eval/token", json={"diet": "veg", "city": "Pune"}).json()["token"]
+        Chat(client, token).say("something warm for dinner under 400")
+
+    season = suggestions.SEASONS[datetime.now(suggestions.IST).month]
+    assert re.search(rf"Time now: .* IST, .* time: .*Pune: {season}", seen["system"])
+    assert offered and all("get_meal_context" not in tools for tools in offered)
+
+
+def test_llm_chain_order_and_override(monkeypatch):
+    from app.agent import llm
+
+    names = [name for _, name in llm.chain_order()]
+    assert names[:2] == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]  # fast Gemini first
+    assert names.index("openai/gpt-oss-120b") < names.index("gemini-4-hydrogen")  # slow last
+    assert len(names) == len(set(names)) == 7
+    monkeypatch.setattr(llm.settings, "llm_chain", "groq:qwen/qwen3.8-27b, gemini:gemini-3.5-flash")
+    assert llm.chain_order() == [("groq", "qwen/qwen3.8-27b"), ("gemini", "gemini-3.5-flash")]

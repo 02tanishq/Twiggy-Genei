@@ -2,7 +2,10 @@
 
 import json
 import uuid
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -10,6 +13,7 @@ from app.agent.prompts import usual_text
 from app.config import settings
 from app.db.models import Order, User, utcnow
 from app.main import create_app
+from app.services import suggestions
 from app.tools import handlers
 from tests.conftest import auth
 from tests.test_mcp_traps import find_dish
@@ -131,6 +135,80 @@ def test_meal_follows_the_clock_in_india(hour, meal):
     from app.services.suggestions import meal_now
 
     assert meal_now(datetime(2026, 12, 24, hour, 30, tzinfo=ZoneInfo("Asia/Kolkata")))[0] == meal
+
+
+# ---------- time-and-weather suggestions ----------
+
+DINNER_IN_WINTER = datetime(2026, 12, 24, 21, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+
+@pytest.mark.parametrize(
+    ("weather", "season", "feel"),
+    [
+        ({"temp_c": 12, "code": 0}, "summer", "cold"),  # live weather beats the season
+        ({"temp_c": 34, "code": 1}, "winter", "hot"),
+        ({"temp_c": 26, "code": 63}, "summer", "rainy"),
+        ({"temp_c": 26, "code": 3}, "winter", "mild"),  # Chennai in December
+        (None, "winter", "cold"),  # no weather: the season stands in
+        (None, "monsoon", "rainy"),
+    ],  # fmt: skip
+)
+def test_weather_decides_what_fits(weather, season, feel):
+    assert suggestions.feel(weather, season) == feel
+
+
+def fake_weather(monkeypatch, *, reply=None, error=None) -> list[dict]:
+    """Point the app at a fake weather service; returns the query params of each call."""
+    calls = []
+
+    def get(url, params, timeout):
+        calls.append(params)
+        if error:
+            raise error
+        return httpx.Response(200, json=reply, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(settings, "weather_url", "https://weather.test/forecast")
+    monkeypatch.setattr(suggestions, "_cache", {})
+    monkeypatch.setattr(suggestions.httpx, "get", get)
+    return calls
+
+
+def test_cold_night_suggests_warm_dinner_and_caches_the_weather(db, monkeypatch):
+    foggy_night = {"current": {"temperature_2m": 9.6, "weather_code": 45}}
+    calls = fake_weather(monkeypatch, reply=foggy_night)
+    now = suggestions.moment(db, "Delhi", now=DINNER_IN_WINTER)
+
+    assert (now.meal, now.season, now.temp_c, now.sky, now.feel) == (
+        "dinner", "winter", 10, "foggy", "cold"
+    )  # fmt: skip
+    assert now.headline == "Dinner time · 10°C and foggy in Delhi · winter"
+    assert now.example == "Something warm and hearty for dinner under ₹400"
+    assert "it feels cold, so lean to something warm and hearty" in now.line()
+    # Only the city's centre (from the dataset's restaurants) is sent, nothing about the user.
+    assert set(calls[0]) == {"latitude", "longitude", "current"}
+    assert 28 < calls[0]["latitude"] < 29 and 76 < calls[0]["longitude"] < 78
+
+    suggestions.moment(db, "Delhi", now=DINNER_IN_WINTER)
+    assert len(calls) == 1  # cached for 30 minutes
+
+
+def test_weather_outage_falls_back_to_the_season(db, monkeypatch):
+    calls = fake_weather(monkeypatch, error=httpx.ConnectTimeout("slow"))
+    now = suggestions.moment(db, "Chennai", budget=250, now=DINNER_IN_WINTER)
+
+    assert (now.temp_c, now.sky, now.feel) == (None, None, "cold")
+    assert now.headline == "Dinner time · Chennai · winter"
+    assert now.example == "Something warm and hearty for dinner under ₹250"  # the user's budget
+    suggestions.moment(db, "Chennai", now=DINNER_IN_WINTER)
+    assert len(calls) == 1  # a failure is remembered too: one timeout per 5 minutes, not per turn
+
+
+def test_now_endpoint_is_for_the_users_city(app_client):
+    token, _ = new_user(app_client, city="Hyderabad")
+    now = app_client.get("/api/now", headers=auth(token)).json()
+    assert now["city"] == "Hyderabad" and now["meal"] in suggestions.MEAL_WORDS
+    assert now["temp_c"] is None  # the weather service is off in tests
+    assert app_client.get("/api/now").status_code == 401
 
 
 def test_usual_is_most_frequent_and_last_order_is_most_recent(app_client, db):

@@ -15,7 +15,11 @@ Rules:
   "under 300" = total at most Rs 300 (pass max_price), "in 30 minutes" = max_eta_minutes=30,
   "spicy" = min_spice=3, "not spicy" = max_spice=1.
 - Specific request (a dish, maybe a restaurant): find it, add_to_cart, then preview_order.
-- Open-ended request with no meal or dish named: prefer what fits the time of day (Time now).
+- Open-ended request (no dish named): lean to what fits the time and weather (Time now).
+  Search for the dishes or cuisine it names (e.g. cuisine="North Indian"), not words like
+  "warm", and say why in a few words ("it's a cold night, so something warm"). Only a
+  tie-breaker: never add a filter the user didn't ask for; their words, the profile and
+  "This request" come first.
 - Open-ended request (no specific dish, e.g. "something healthy and cheap"): search, then call
   show_options with the 2-3 best dish_ids. Add nothing to the cart until the user picks one.
 - After show_options, add a dish only once the user has picked one (by name, "the first one",

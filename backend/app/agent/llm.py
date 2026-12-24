@@ -70,13 +70,29 @@ class ProviderChain:
         raise LLMUnavailable("; ".join(failures))
 
 
+def _names(*parts: str | None) -> list[str]:
+    return [n.strip() for part in parts if part for n in part.split(",") if n.strip()]
+
+
+def chain_order() -> list[tuple[str, str]]:
+    """(provider, model) in the order they're tried. Fast first: the two Gemini Flash-Lite
+    models, then the Groq models (about 0.5 s a call, but only 8,000 tokens a minute each),
+    then the slower Gemini models. LLM_CHAIN overrides it all."""
+    if settings.llm_chain:
+        return [tuple(item.split(":", 1)) for item in _names(settings.llm_chain)]
+    order = [("gemini", n) for n in _names(settings.gemini_model, settings.gemini_fallback_model)]
+    order += [("groq", n) for n in _names(settings.groq_model, settings.groq_extra_models,
+                                          settings.groq_fallback_model)]  # fmt: skip
+    order += [("gemini", n) for n in _names(settings.gemini_extra_models)]
+    return list(dict.fromkeys(order))
+
+
 def _providers() -> list[tuple[str, BaseChatModel]]:
     models: list[tuple[str, BaseChatModel]] = []
-    if settings.gemini_api_key:
-        from langchain_google_genai import ChatGoogleGenerativeAI
+    for provider, name in chain_order():
+        if provider == "gemini" and settings.gemini_api_key:
+            from langchain_google_genai import ChatGoogleGenerativeAI
 
-        names = [settings.gemini_model, settings.gemini_fallback_model]
-        for name in dict.fromkeys(n for n in names if n):
             model = ChatGoogleGenerativeAI(
                 model=name,
                 google_api_key=settings.gemini_api_key,
@@ -84,12 +100,9 @@ def _providers() -> list[tuple[str, BaseChatModel]]:
                 max_retries=settings.llm_retries,
                 timeout=settings.llm_timeout_seconds,
             )
-            models.append((name, model))
-    if settings.groq_api_key:
-        from langchain_groq import ChatGroq
+        elif provider == "groq" and settings.groq_api_key:
+            from langchain_groq import ChatGroq
 
-        names = [settings.groq_model, settings.groq_fallback_model]
-        for name in dict.fromkeys(n for n in names if n):
             model = ChatGroq(
                 model=name,
                 api_key=settings.groq_api_key,
@@ -97,7 +110,9 @@ def _providers() -> list[tuple[str, BaseChatModel]]:
                 max_retries=settings.llm_retries,
                 timeout=settings.llm_timeout_seconds,
             )
-            models.append((name, model))
+        else:
+            continue  # no key for this provider
+        models.append((name, model))
     return models
 
 

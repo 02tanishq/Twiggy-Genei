@@ -19,7 +19,7 @@ INTERNAL_URL = "http://genie.internal"
 
 # place_order is never offered to the LLM: only the confirm gate (graph code) calls it, after
 # the human said yes. ping is for humans testing a connection.
-HIDDEN_FROM_LLM = {"place_order", "ping"}
+HIDDEN_FROM_LLM = {"place_order", "ping", "get_meal_context"}  # Genie has it in its prompt
 
 
 @dataclass

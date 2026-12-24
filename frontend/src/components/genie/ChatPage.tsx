@@ -1,4 +1,16 @@
-import { Mic, MessageSquarePlus, Repeat2, SendHorizontal, Sparkles, Volume2, VolumeX } from 'lucide-react'
+import {
+  CloudRain,
+  Clock,
+  Mic,
+  MessageSquarePlus,
+  Repeat2,
+  SendHorizontal,
+  Snowflake,
+  Sparkles,
+  Sun,
+  Volume2,
+  VolumeX,
+} from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { api, streamChat } from '@/api'
@@ -12,6 +24,7 @@ import type {
   Cart,
   DishOption,
   Entry,
+  Moment,
   Pending,
   Profile,
   ThreadSummary,
@@ -21,13 +34,16 @@ import type {
 
 type Assistant = Extract<Entry, { role: 'assistant' }>
 
-// Time-of-day suggestions on a new chat (Genie also gets the meal period in its prompt).
-function examplesNow(): string[] {
+const FEEL_ICON = { cold: Snowflake, hot: Sun, rainy: CloudRain, mild: Clock }
+
+// Suggestions on a new chat: the first fits the time and weather (from /api/now; Genie gets the
+// same in its prompt), else the hour alone.
+function examplesNow(moment: Moment | null): string[] {
   const hour = Number(
     new Intl.DateTimeFormat('en-IN', { hour: 'numeric', hourCycle: 'h23', timeZone: 'Asia/Kolkata' }).format(new Date()),
   )
-  const meal =
-    hour >= 5 && hour < 11
+  const meal = moment?.example ??
+    (hour >= 5 && hour < 11
       ? 'Idli or dosa for breakfast under ₹200'
       : hour >= 11 && hour < 15
         ? 'A light veg lunch under ₹300'
@@ -35,7 +51,7 @@ function examplesNow(): string[] {
           ? 'A spicy evening snack under ₹150'
           : hour >= 19 && hour < 23
             ? 'Chicken biryani for two'
-            : 'Something quick that arrives in 30 minutes'
+            : 'Something quick that arrives in 30 minutes')
   return [meal, 'Something spicy under ₹300 that arrives in 30 minutes', 'kuch meetha chahiye 200 tak', "Where's my order?"]
 }
 
@@ -60,6 +76,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [orders, setOrders] = useState<Tracking[]>([])
   const [threads, setThreads] = useState<ThreadSummary[]>([])
   const [usual, setUsual] = useState<Usual | null>(null)
+  const [moment, setMoment] = useState<Moment | null>(null)
   const [request, setRequest] = useState<string[]>([]) // constraints said in this chat
   const [speakOn, setSpeakOn] = useState(() => localStorage.getItem('twiggy_speak') === '1')
   const [voiceNote, setVoiceNote] = useState('')
@@ -104,6 +121,11 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       .then((m) => setUsual(m.usual))
       .catch(() => {})
   }, [orderRefresh])
+
+  // Time and weather for the new-chat screen, refreshed with each new chat.
+  useEffect(() => {
+    api<Moment>('/api/now').then(setMoment).catch(() => setMoment(null))
+  }, [thread])
 
   useEffect(() => {
     localStorage.setItem(storageKey, thread)
@@ -272,6 +294,9 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                   {me.avoid.length ? ` · avoiding ${me.avoid.join(', ')}` : ''}
                   {me.default_budget ? ` · budget ${rupees(me.default_budget)}` : ''} · {me.city}
                 </p>
+                <p className="flex h-5 items-center justify-center gap-1.5 text-sm text-muted-foreground">
+                  {moment && <MomentLine moment={moment} />}
+                </p>
                 {usual?.restaurant_open && (
                   <div>
                     <Button
@@ -290,7 +315,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                   </div>
                 )}
                 <div className="flex flex-wrap justify-center gap-2 pt-2">
-                  {examplesNow().map((e) => (
+                  {examplesNow(moment).map((e) => (
                     <Button key={e} variant="outline" size="sm" onClick={() => send(e)}>
                       {e}
                     </Button>
@@ -431,5 +456,15 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
         <OrderHistory orders={orders} selected={orderId} onSelect={setOrderId} />
       </aside>
     </div>
+  )
+}
+
+function MomentLine({ moment }: { moment: Moment }) {
+  const Icon = FEEL_ICON[moment.feel]
+  return (
+    <>
+      <Icon className="size-4 shrink-0" aria-hidden />
+      <span className="truncate">{moment.headline}</span>
+    </>
   )
 }
