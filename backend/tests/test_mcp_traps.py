@@ -7,6 +7,7 @@ without a valid, unexpired, single-use confirmation id.
 import asyncio
 import json
 import math
+import os
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
@@ -20,6 +21,11 @@ from app.tools.guardrails import _INJECTION_RE, avoided
 from tests.mcp_client import connect, eval_token
 
 pytestmark = pytest.mark.anyio
+# These change rows directly (close a restaurant, expire an id, ...), so they can't run against
+# a deployment: they run locally and in CI.
+writes_db = pytest.mark.skipif(
+    bool(os.environ.get("TRAPS_BASE_URL")), reason="edits the database directly"
+)
 
 REQUIRED_TOOLS = {
     "search_restaurants",
@@ -231,6 +237,7 @@ async def test_closed_restaurant_cannot_take_orders(live_url, db):
         assert not {r["restaurant_id"] for r in found["restaurants"]} & set(CLOSED)
 
 
+@writes_db
 async def test_restaurant_closing_after_preview_blocks_the_order(live_url, db):
     dish = find_dish(db, city="Chennai", where=lambda d: not d.allergens)
     async with user(live_url, diet="nonveg", city="Chennai") as t:
@@ -330,6 +337,7 @@ async def test_parallel_different_previews_of_one_cart_order_once(live_url, db):
     assert codes == {"CART_CHANGED"}
 
 
+@writes_db
 async def test_expired_confirmation_is_rejected(live_url, db):
     dish = find_dish(db, where=lambda d: not d.allergens)
     async with user(live_url) as t:
@@ -353,6 +361,7 @@ async def test_cart_change_after_preview_invalidates_it(live_url, db):
         await t.ok("place_order", confirmation_id=cid)
 
 
+@writes_db
 async def test_price_change_after_preview_invalidates_it(live_url, db):
     dish = find_dish(db, city="Hyderabad", where=lambda d: not d.allergens)
     async with user(live_url, city="Hyderabad") as t:
@@ -456,6 +465,7 @@ async def test_cancel_while_placed_then_not_again(live_url, db):
         assert err["error"] == "NOT_CANCELLABLE"
 
 
+@writes_db
 async def test_cannot_cancel_once_preparing(live_url, db):
     dish = find_dish(db, where=lambda d: not d.allergens)
     async with user(live_url) as t:

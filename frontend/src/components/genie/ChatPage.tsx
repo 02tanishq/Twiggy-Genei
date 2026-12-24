@@ -1,9 +1,10 @@
-import { MessageSquarePlus, Repeat2, SendHorizontal, Sparkles } from 'lucide-react'
+import { Mic, MessageSquarePlus, Repeat2, SendHorizontal, Sparkles, Volume2, VolumeX } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import { api, streamChat } from '@/api'
 import { CartPanel } from '@/components/genie/CartPanel'
 import { OrderHistory, OrderPanel } from '@/components/genie/OrderPanel'
+import { canListen, canSpeak, speak, useMic } from '@/components/genie/voice'
 import { ConfirmCard, OptionCards, OrderCard, ToolTrace, rupees } from '@/components/genie/cards'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -20,12 +21,23 @@ import type {
 
 type Assistant = Extract<Entry, { role: 'assistant' }>
 
-const EXAMPLES = [
-  'Something spicy under ₹300 that arrives in 30 minutes',
-  'Chicken biryani for two',
-  'A dessert under ₹150',
-  "Where's my order?",
-]
+// Time-of-day suggestions on a new chat (Genie also gets the meal period in its prompt).
+function examplesNow(): string[] {
+  const hour = Number(
+    new Intl.DateTimeFormat('en-IN', { hour: 'numeric', hourCycle: 'h23', timeZone: 'Asia/Kolkata' }).format(new Date()),
+  )
+  const meal =
+    hour >= 5 && hour < 11
+      ? 'Idli or dosa for breakfast under ₹200'
+      : hour >= 11 && hour < 15
+        ? 'A light veg lunch under ₹300'
+        : hour >= 15 && hour < 19
+          ? 'A spicy evening snack under ₹150'
+          : hour >= 19 && hour < 23
+            ? 'Chicken biryani for two'
+            : 'Something quick that arrives in 30 minutes'
+  return [meal, 'Something spicy under ₹300 that arrives in 30 minutes', 'kuch meetha chahiye 200 tak', "Where's my order?"]
+}
 
 const newThread = () => crypto.randomUUID().replaceAll('-', '').slice(0, 16)
 
@@ -40,6 +52,8 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
   const [orders, setOrders] = useState<Tracking[]>([])
   const [threads, setThreads] = useState<ThreadSummary[]>([])
   const [usual, setUsual] = useState<Usual | null>(null)
+  const [speakOn, setSpeakOn] = useState(() => localStorage.getItem('twiggy_speak') === '1')
+  const mic = useMic((text) => send(text))
   const [busy, setBusy] = useState(false)
   const [input, setInput] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
@@ -122,8 +136,11 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       { role: 'user', text: shown ?? text },
       { role: 'assistant', text: '', tools: [] },
     ])
+    let spoken = '' // what the speaker reads out: the reply, then any question on a card
     try {
       await streamChat({ message: text, thread_id: thread, action }, (event, data) => {
+        if (event === 'token') spoken += data.text
+        if (event === 'confirm' && data.question) spoken += ` ${data.question}`
         if (event === 'token') updateLast((a) => ({ ...a, text: a.text + data.text }))
         else if (event === 'tool_call') updateLast((a) => ({ ...a, tools: [...a.tools, data] }))
         else if (event === 'tool_result') {
@@ -152,6 +169,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
       updateLast((a) => ({ ...a, error: (err as Error).message }))
     } finally {
       setBusy(false)
+      if (speakOn) speak(spoken)
       loadThreads()
       inputRef.current?.focus()
     }
@@ -218,7 +236,7 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                   </div>
                 )}
                 <div className="flex flex-wrap justify-center gap-2 pt-2">
-                  {EXAMPLES.map((e) => (
+                  {examplesNow().map((e) => (
                     <Button key={e} variant="outline" size="sm" onClick={() => send(e)}>
                       {e}
                     </Button>
@@ -281,6 +299,39 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
               onChange={(e) => setInput(e.target.value)}
               disabled={busy}
             />
+            {canListen && (
+              <Button
+                type="button"
+                variant={mic.listening ? 'destructive' : 'outline'}
+                size="icon-lg"
+                className={`size-10 ${mic.listening ? 'animate-pulse' : ''}`}
+                title={mic.listening ? 'Listening… tap to stop' : 'Speak (yes / haan works too)'}
+                aria-label="Speak your message"
+                disabled={busy}
+                onClick={() => (mic.listening ? mic.stop() : mic.start())}
+              >
+                <Mic />
+              </Button>
+            )}
+            {canSpeak && (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-lg"
+                className="size-10"
+                title={speakOn ? 'Reading replies aloud: tap to stop' : 'Read replies aloud'}
+                aria-label="Read replies aloud"
+                aria-pressed={speakOn}
+                onClick={() => {
+                  const next = !speakOn
+                  setSpeakOn(next)
+                  localStorage.setItem('twiggy_speak', next ? '1' : '0')
+                  if (!next) window.speechSynthesis.cancel()
+                }}
+              >
+                {speakOn ? <Volume2 /> : <VolumeX />}
+              </Button>
+            )}
             <Button type="submit" size="icon-lg" className="size-10" disabled={busy || !input.trim()}>
               <SendHorizontal />
             </Button>

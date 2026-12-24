@@ -12,6 +12,7 @@ Rules:
   "under 300" = total at most Rs 300 (pass max_price), "in 30 minutes" = max_eta_minutes=30,
   "spicy" = min_spice=3, "not spicy" = max_spice=1.
 - Specific request (a dish, maybe a restaurant): find it, add_to_cart, then preview_order.
+- Open-ended request with no meal or dish named: prefer what fits the time of day (Time now).
 - Open-ended request (no specific dish, e.g. "something healthy and cheap"): search, then call
   show_options with the 2-3 best dish_ids. Add nothing to the cart until the user picks one.
 - After show_options, add a dish only once the user has picked one (by name, "the first one",
@@ -36,8 +37,10 @@ Rules:
   preview_order. On a vague first message, you may suggest it ("Your usual from X?").
 - Ask at most one clarifying question per request; otherwise choose sensible defaults
   (highest-rated safe option within budget).
-- Reply in the language of the user's latest message: English for English, Hinglish only
-  if they wrote Hinglish. 1-3 short sentences. The app shows
+- Reply in the language of the user's latest message: English for English; Hinglish (Hindi in
+  Latin letters, e.g. "Yeh rahe kuch options, kaunsa chahiye?") if they wrote Hinglish.
+  Hinglish words: chahiye = want, ke andar / tak = under (a price), meetha = sweet,
+  teekha = spicy, haan = yes, nahi = no. 1-3 short sentences. The app shows
   cards for options, the cart and the preview, so don't repeat every detail. Write prices as ₹."""
 
 CONTEXT = """User profile: diet {diet}; allergens {allergens}; other foods to avoid (matched by
@@ -45,7 +48,7 @@ dish name only) {avoid}; city {city}; budget {budget}; delivery address {address
 Cart: {cart}
 Latest order: {order}
 Usual: {usual}
-Time now: {now} IST."""
+Time now: {now}."""
 
 ASK = """The message is too vague to act on. Ask exactly ONE short clarifying question that offers
 2-3 concrete choices fitting the profile (a cuisine, a dish or a budget). Don't call tools."""
@@ -125,47 +128,96 @@ def context(
 
 
 OVER_LIMIT = "OVER_LIMIT"  # Genie-side ack: total above a limit the user stated in the chat
-SOFT_YES = "Just to be sure: shall I go ahead? Reply yes or no."
+
+# Messages the app writes itself (not the LLM), in the user's language: "en" or "hi" (Hinglish).
+TEXT = {
+    "en": {
+        "preview_ready": "Here's your order. Confirm to place it, or tell me what to change.",
+        "options": "Here are a few options. Pick one and I'll add it.",
+        "soft_yes": "Just to be sure: shall I go ahead? Reply yes or no.",
+        "not_placed": "Okay, I haven't placed it. Your cart is saved if you change your mind.",
+        "kept": "Okay, your order stays as it is.",
+        "stuck": "I couldn't finish that. Could you say it more specifically?",
+    },
+    "hi": {
+        "preview_ready": "Yeh raha aapka order. Confirm kijiye, ya bataiye kya badalna hai.",
+        "options": "Yeh rahe kuch options. Ek chuniye, main add kar dunga.",
+        "soft_yes": "Pakka? Order kar doon? Haan ya nahi boliye.",
+        "not_placed": "Theek hai, order nahi kiya. Aapka cart saved hai.",
+        "kept": "Theek hai, aapka order waise hi rahega.",
+        "stuck": "Yeh poora nahi ho paya. Thoda aur saaf bata sakte hain?",
+    },
+}
 
 
-def ack_question(ack: str, total: int, budget: int | None, limit: int | None = None) -> str:
+def text(key: str, lang: str = "en") -> str:
+    return TEXT.get(lang, TEXT["en"])[key]
+
+
+def ack_question(
+    ack: str, total: int, budget: int | None, limit: int | None = None, lang: str = "en"
+) -> str:
+    hi = lang == "hi"
     if ack == OVER_LIMIT:
+        if hi:
+            return f"Yeh ₹{total:,} hai, aapke bataye ₹{limit:,} se zyada. Phir bhi order karun?"
         return f"That's ₹{total:,}, above the ₹{limit:,} you asked for. Order anyway?"
     if ack == "OVER_BUDGET":
+        if hi:
+            return f"Yeh ₹{total:,} hai, aapke ₹{budget:,} budget se zyada. Phir bhi order karun?"
         return f"That's ₹{total:,}, above your ₹{budget:,} budget. Order anyway?"
-    limit = settings.high_value_threshold
-    return f"That's ₹{total:,}, above ₹{limit:,}. Please confirm once more to place it."
+    high = settings.high_value_threshold
+    if hi:
+        return f"Yeh ₹{total:,} hai, ₹{high:,} se zyada. Order ke liye ek baar aur confirm kijiye."
+    return f"That's ₹{total:,}, above ₹{high:,}. Please confirm once more to place it."
 
 
-def placed_message(order: dict) -> str:
-    return (
-        f"Order placed! {order['restaurant_name']}, ₹{order['total']:,}, arriving in about "
-        f'{order["eta_minutes"]} minutes. Ask me "where\'s my order?" any time.'
+def placed_message(order: dict, lang: str = "en") -> str:
+    name, total, eta = order["restaurant_name"], f"₹{order['total']:,}", order["eta_minutes"]
+    if lang == "hi":
+        return (
+            f"Order ho gaya! {name}, {total}, lagbhag {eta} minute mein pahunchega. "
+            'Kabhi bhi poochiye "mera order kahan hai?"'
+        )
+    return f"Order placed! {name}, {total}, arriving in about {eta} minutes. " + (
+        'Ask me "where\'s my order?" any time.'
     )
 
 
 FAILED = {
-    "CONFIRMATION_EXPIRED": "The preview expired (previews last 10 minutes).",
-    "CART_CHANGED": "Your cart, prices or delivery address changed after the preview.",
-    "CONFIRMATION_USED": "That preview was already used for an order.",
+    "en": {
+        "CONFIRMATION_EXPIRED": "The preview expired (previews last 10 minutes).",
+        "CART_CHANGED": "Your cart, prices or delivery address changed after the preview.",
+        "CONFIRMATION_USED": "That preview was already used for an order.",
+    },
+    "hi": {
+        "CONFIRMATION_EXPIRED": "Preview expire ho gaya (10 minute tak valid rehta hai).",
+        "CART_CHANGED": "Preview ke baad cart, price ya address badal gaya.",
+        "CONFIRMATION_USED": "Yeh preview pehle hi ek order ke liye use ho chuka hai.",
+    },
 }
 
 
-def failed_message(error: dict) -> str:
-    reason = FAILED.get(error.get("error"), error.get("message", "Something went wrong."))
+def failed_message(error: dict, lang: str = "en") -> str:
+    reasons = FAILED.get(lang, FAILED["en"])
+    reason = reasons.get(error.get("error"), error.get("message", "Something went wrong."))
+    if lang == "hi":
+        return f"Order nahi ho paya. {reason} Naya preview dikhaun?"
     return f"I couldn't place the order. {reason} Want me to show a fresh preview?"
 
 
-def cancel_question(order: dict) -> str:
+def cancel_question(order: dict, lang: str = "en") -> str:
     items = ", ".join(f"{i['qty']} x {i['name']}" for i in order["items"])
-    return f"Cancel your order from {order['restaurant_name']} ({items}, ₹{order['total']:,})?"
+    what = f"{order['restaurant_name']} ({items}, ₹{order['total']:,})"
+    return f"{what} ka order cancel karun?" if lang == "hi" else f"Cancel your order from {what}?"
 
 
-def cancelled_message(result: dict) -> str:
+def cancelled_message(result: dict, lang: str = "en") -> str:
+    hi = lang == "hi"
     if result.get("status") == "CANCELLED":
-        return "Done: your order is cancelled."
-    return f"I couldn't cancel it. {result.get('message', '')}".strip()
+        return "Ho gaya: aapka order cancel ho gaya." if hi else "Done: your order is cancelled."
+    why = result.get("message", "")
+    return (f"Cancel nahi ho paya. {why}" if hi else f"I couldn't cancel it. {why}").strip()
 
 
-KEPT = "Okay, your order stays as it is."
 SLOW = "Genie took too long (the AI service is slow right now). Please try again."

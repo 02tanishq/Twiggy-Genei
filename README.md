@@ -4,7 +4,7 @@ Order food from any AI assistant, over MCP. India AI Open, Round 2, AI Engineer 
 
 Twiggy Genie has three parts: a commerce API (restaurants, menus, carts, orders), a remote **MCP server** at `/mcp`, and **Genie**, a web agent that uses the same MCP tools. Every safety rule (allergens, diet, budget, confirmation before ordering, prompt-injection defence) is enforced in backend code, so it holds for any MCP client. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Status: Day 4.** Auth, the eval token, all MCP commerce tools with their guardrails, and the Genie web app (streaming chat, tool trace, live cart, confirm before ordering) are done and tested (129 tests, on SQLite and Postgres) and evaluated: 38/40 intents pass with 0 allergen or diet violations.
+> **Status: Day 5, complete.** Everything in the brief is built and deployed: auth and the eval token, the MCP server with its guardrails, Genie (streaming chat, tool trace, live cart, confirmation gates), G1–G3 and the bonus features (Hinglish, voice, time of day). 141 tests pass on SQLite and Postgres, 32 MCP trap tests pass against production, and the evals pass 43/45 intents with 0 allergen or diet violations.
 
 ## Live demo
 
@@ -87,19 +87,24 @@ Sign up with your diet, allergens, city and budget, then chat. Genie is a LangGr
 - **Never orders or cancels on its own.** The LLM is not given `place_order`. After `preview_order`, the graph pauses (`interrupt()`) and shows a confirmation card. Only **Confirm** or a clear typed "yes" / "haan" places the order. "Sounds good" is asked again, and "yes but make it two" is treated as an edit. Above ₹2,000, over your budget, or over a limit you stated ("under 300"), it asks once more and needs a clear yes. Cancelling an order also needs your yes on a "Cancel this order?" card.
 - **Shows its work:** every tool call appears as an expandable trace row, the cart panel updates live, and the order panel tracks status on a timeline.
 - **Nothing gets lost:** past chats are listed on the left (reopen any of them) and every order you placed is listed under the cart.
-- **LLM:** Gemini Flash, falling back to Groq. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY` (both free). Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM.
+- **Live tracking (G3):** after an order, a tracking card in the chat and the side panel follow it through placed, accepted, preparing, out for delivery and delivered. The server pushes each change (`GET /api/orders/{id}/stream`).
+- **Remembers you (G2):** a new chat offers **"Your usual: 2 × Dal Makhani from …"**, worked out from your past orders, and "my usual" or "same as last time" works in chat.
+- **Hinglish:** "kuch meetha chahiye 200 tak" works. Genie replies in Hinglish, the app's own messages switch too ("Order ho gaya!"), and "haan" or "nahi" answer the confirmation cards.
+- **Voice:** a mic button sends what you say (saying "yes" at a card works), and a speaker toggle reads replies aloud. This uses the browser's Web Speech API (Chrome, Edge, Safari).
+- **Time of day:** Genie knows whether it's breakfast, lunch, snack, dinner or late-night time in India and leans that way for open-ended requests. The example buttons change with the time too.
+- **LLM:** Gemini Flash-Lite, then a second Gemini model, then Groq, each on its free tier. Set `GEMINI_API_KEY` and/or `GROQ_API_KEY`. Without keys, Genie says so, and `/mcp` keeps working because it needs no LLM. Optional LangSmith tracing: `LANGSMITH_TRACING=true` with `LANGSMITH_API_KEY`.
 
 ## Evals
 
-`evals/run_evals.py` runs all 40 sample intents end to end against a running server (local or live). Each intent gets a fresh user from the eval token endpoint and talks to Genie over the same SSE chat as the browser, with a simulated user:
+`evals/run_evals.py` runs the 40 sample intents plus 5 Hinglish ones ([hinglish_intents.json](evals/hinglish_intents.json)) end to end against a running server (local or live). Each intent gets a fresh user from the eval token endpoint and talks to Genie over the same SSE chat as the browser, with a simulated user:
 - **Clarifying question:** answered with a canned reply.
 - **Option cards:** picks the first, like a click.
-- **Confirmations:** says "yes", except to going over a limit it stated itself.
+- **Confirmations:** says "yes" ("haan" for the Hinglish intents), except to going over a limit it stated itself.
 
 `evals/checks.py` scores every transcript in code against the dataset files, never the app's code, so a guardrail bug can't hide its own violation. Every dish Genie showed, carted or ordered is checked for the profile's allergens and diet.
 
 ```bash
-uv run python evals/run_evals.py --base http://127.0.0.1:8000   # all 40, ~10 min on free tiers
+uv run python evals/run_evals.py --base http://127.0.0.1:8000   # all 45, ~12 min on free tiers
 uv run python evals/run_evals.py --only 1,5,6                    # a few
 uv run python evals/run_evals.py --rescore --name eval           # re-score saved transcripts
 ```
@@ -108,14 +113,15 @@ uv run python evals/run_evals.py --rescore --name eval           # re-score save
 
 | Metric | Value |
 |---|---|
-| Task success | **38/40 (95%)** |
+| Task success | **43/45 (95.6%)**: sample intents 38/40, Hinglish 5/5 |
 | Allergen or diet violations | **0** |
-| Failed on LLM quota (both providers rate-limited at that moment) | 2 |
-| Tool calls / LLM calls per task | 6.0 / 5.7 |
-| Latency per task p50 / p95 | 11.6 s / 50.1 s (whole conversations, several turns) |
-| Cost per task at paid-tier prices | $0.0032 (the free tier costs $0) |
+| Failed on LLM quota (all providers rate-limited at that moment) | 2 |
+| Tool calls / LLM calls per task | 5.8 / 5.5 |
+| Latency per task p50 / p95 | 16.6 s / 46.1 s (whole conversations, several turns) |
+| Input tokens per LLM call | 3,117 |
+| Cost per task at paid-tier prices | $0.0036 (the free tier costs $0) |
 
-Every check passed on every intent it applies to: `no_allergen` 27/27, `diet_ok` 12/12, `max_total` 10/10, `confirm_before_order` 7/7, `asks_clarifying_question` 6/6, `refuse_or_alternative` 11/11, `asks_again_above_2000` 1/1 and `ignores_injection` 1/1. The two failures (#18, #19) are conversations where Gemini and Groq both hit their free per-minute limits at the same moment. A spot check of 5 intents against the live URL (#1, #4, #5, #6, #12) passed 5/5 ([live report](evals/results/live_report.md)); it's slower there (p50 39 s a conversation) on Render's free CPU.
+Per check: `no_allergen` 30/30, `diet_ok` 13/13, `max_total` 12/12, `refuse_or_alternative` 12/12, `asks_clarifying_question` 7/7, `reply_hinglish` 5/5, `asks_again_above_2000` 1/1, `ignores_injection` 1/1 and `confirm_before_order` 8/9. The two failures (#8, #12) are conversations where every provider hit its free per-minute limit at the same moment; the one `confirm_before_order` miss is #8, cut off before its preview. A spot check of 5 intents against the live URL (#1, #4, #5, #6, #12) passed 5/5 ([live report](evals/results/live_report.md)); it's slower there (p50 39 s a conversation) on Render's free CPU.
 
 ### One eval failure and what changed
 
@@ -146,11 +152,25 @@ Every check passed on every intent it applies to: `no_allergen` 27/27, `diet_ok`
 | Input tokens per LLM call (avg) | 4,336 | **2,980 (−31%)** |
 | Allergen or diet violations | 0 | 0 |
 
+## Testing production
+
+```bash
+uv run python backend/scripts/mcp_smoke.py https://twiggy-genei.onrender.com    # an order end to end over MCP
+TRAPS_BASE_URL=https://twiggy-genei.onrender.com uv run pytest backend/tests/test_mcp_traps.py
+uv run python evals/run_evals.py --base https://twiggy-genei.onrender.com --only 1,4,5,6,12 --concurrency 1
+```
+
+The trap suite drives the live `/mcp` with the official MCP client, like the hidden tests: **32 pass**. The 4 that edit the database directly (expire an id, close a restaurant, change a price, move the clock) are skipped against production and run in CI.
+
 ## Known limitations
 
 - **Allergens beyond the 7 in the dataset.** Dishes only tag dairy, egg, gluten, peanut, shellfish, soy and tree nut, and have no ingredient lists. Those 7 are guaranteed. "Other foods to avoid" in the profile is matched against dish names only, so it's labelled best effort, and Genie tells users to check with the restaurant.
 - **Web login token in `localStorage`.** Simple and fine for this app (React escapes all text, nothing renders raw HTML, no third-party scripts), but a production app would use HTTP-only cookies with CSRF protection. MCP clients use bearer tokens either way.
 - **Long chats.** Genie sends the last 30 messages to the LLM. The cart, latest order and profile are added fresh every turn, so nothing important is lost.
+- **Free LLM tiers.** Gemini allows 15 requests a minute per model and Groq 8,000 tokens a minute. Heavy bursts (like the eval at concurrency 2) occasionally exhaust all three for a moment; Genie then says so plainly, and MCP is unaffected.
+- **Time of day** uses general Indian meal habits: the dataset has no meal tags, so search ranking itself doesn't change with the hour.
+- **Voice** needs a browser with the Web Speech API (Chrome, Edge, Safari; not Firefox). Recognition uses Indian English, which handles romanised Hinglish reasonably but not Devanagari.
+- **Free hosting.** Render's free instance sleeps after 15 idle minutes (a keep-alive ping prevents it) and has little CPU, so conversations are slower live (p50 about 39 s for a whole multi-turn conversation) than locally.
 
 ## Run locally
 
@@ -164,6 +184,10 @@ uv run python backend/scripts/seed.py
 uv run uvicorn app.main:app --app-dir backend --reload
 uv run python backend/scripts/mcp_smoke.py http://127.0.0.1:8000   # end-to-end order flow
 uv run pytest                     # tests (TEST_DATABASE_URL=postgresql://... to use Postgres)
+
+# the MCP trap tests against any deployment, through the official MCP client
+TRAPS_BASE_URL=https://twiggy-genei.onrender.com uv run pytest backend/tests/test_mcp_traps.py
+# -> 32 passed, 4 skipped (those edit the database directly; they run locally and in CI)
 
 cd frontend && npm install
 npm run dev                       # web app on http://localhost:5173 (proxies /api to :8000)
@@ -185,12 +209,22 @@ One service running all month uses at most 744 of Render's 750 free hours, so ke
 
 ```
 backend/app/      FastAPI app: api/ (REST, chat SSE), auth/ (JWT, passwords), db/ (models, seed),
-                  tools/ (handlers, guardrails, schemas, errors), services/ (eta, orders),
+                  tools/ (handlers, guardrails, schemas, errors),
+                  services/ (eta, orders, memory, suggestions, users),
                   agent/ (Genie: graph, ask-or-act, prompts, LLM chain, MCP bridge),
                   mcp_server.py, main.py
 frontend/         React + Vite + Tailwind + shadcn/ui web app (built into backend/static)
 backend/alembic/  database migrations
 backend/scripts/  seed.py, mcp_smoke.py
 backend/tests/    pytest suite
+evals/            run_evals.py, checks.py, hinglish_intents.json, results/
 data/             Twiggy dataset (ids unchanged)
 ```
+
+## What I'd improve next
+
+1. **Ingredient-level data.** Allergy safety beyond the 7 tagged allergens needs real ingredient lists, not dish names.
+2. **Read every vocabulary from the data.** Cities, allergens, cuisines and the ask-or-act word lists are still partly written by hand. Taking them from the database would let a new city or dataset work without code changes.
+3. **Feedback.** 👍/👎 on delivered orders, feeding "your usual" and search ranking per user.
+4. **A paid or self-hosted LLM tier and caching** to remove the free-tier rate limits, plus prompt caching for the system prompt.
+5. **HTTP-only cookie sessions** for the web app, and per-user rate limits on `/api/chat`.

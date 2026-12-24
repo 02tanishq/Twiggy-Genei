@@ -20,6 +20,7 @@ from app.agent import prompts
 from app.agent.intent import (
     classify_cancel_reply,
     classify_reply,
+    is_hinglish,
     should_ask,
     stated_budget,
     vocabulary,
@@ -330,7 +331,7 @@ def test_soft_approval_is_asked_again(db):
     with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
         chat.say("one paneer roll please")
         (again,) = kinds(chat.say("sounds good"), "confirm")
-        assert again["kind"] == "confirm" and again["question"] == prompts.SOFT_YES
+        assert again["kind"] == "confirm" and again["question"] == prompts.text("soft_yes")
         assert orders_of(db, chat) == 0
         assert kinds(chat.say("yes"), "order")
 
@@ -341,7 +342,9 @@ def test_extra_questions_need_an_explicit_yes(db):
         chat.say("20 paneer rolls for the office")
         assert kinds(chat.say("ok"), "confirm")[0]["ack"] == "HIGH_VALUE"  # ok is fine at first
         (again,) = kinds(chat.say("ok"), "confirm")  # ...but not for a ₹2,000+ order
-        assert again["ack"] == "HIGH_VALUE" and again["question"].startswith(prompts.SOFT_YES)
+        assert again["ack"] == "HIGH_VALUE" and again["question"].startswith(
+            prompts.text("soft_yes")
+        )
         assert orders_of(db, chat) == 0
         assert kinds(chat.say("haan"), "order")
 
@@ -396,7 +399,7 @@ def test_keeping_the_order_cancels_nothing(db):
         model.steps.append(call("cancel_order", order_id=order["order_id"]))
         chat.say("cancel my order")
         events = chat.say(action="cancel")  # the "Keep order" button
-        assert prompts.KEPT in "".join(t["text"] for t in kinds(events, "token"))
+        assert prompts.text("kept") in "".join(t["text"] for t in kinds(events, "token"))
         status = chat.client.get(f"/api/orders/{order['order_id']}", headers=auth(chat.token))
         assert status.json()["status"] != "CANCELLED"
 
@@ -477,3 +480,26 @@ def test_llm_sees_compact_results_without_descriptions(db):
     with genie(*steps) as (chat, _):
         chat.say("dosa from dosa junction")
         chat.say("something else then")
+
+
+def test_the_apps_own_messages_follow_hinglish(db):
+    dish = find_dish(db, where=lambda d: not d.allergens and d.veg_type == "veg")
+    with genie(call("add_to_cart", dish_id=dish.id), call("preview_order")) as (chat, _):
+        first = "".join(t["text"] for t in kinds(chat.say("ek paneer roll bhej do"), "token"))
+        assert first == prompts.text("preview_ready", "hi")
+        placed = "".join(t["text"] for t in kinds(chat.say("haan"), "token"))
+        assert placed.startswith("Order ho gaya!")
+
+
+@pytest.mark.parametrize(
+    ("text", "hinglish"),
+    [
+        ("do chicken biryani bhej do", True),
+        ("kuch meetha chahiye 200 tak", True),
+        ("biryani ke saath raita aur salad", True),
+        ("chicken biryani for two", False),
+        ("I want something to eat", False),
+    ],
+)
+def test_is_hinglish(text, hinglish):
+    assert is_hinglish(text) is hinglish

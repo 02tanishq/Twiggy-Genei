@@ -71,7 +71,14 @@ def auth(token: str) -> dict:
 
 @pytest.fixture(scope="session")
 def live_url():
-    """The real app on a real port, so tests can use the official MCP client over HTTP."""
+    """The real app on a real port, so tests can use the official MCP client over HTTP.
+
+    TRAPS_BASE_URL=https://... runs the MCP trap tests against that deployment instead (tests
+    that edit the database directly are skipped there).
+    """
+    if remote := os.environ.get("TRAPS_BASE_URL"):
+        yield remote.rstrip("/")
+        return
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

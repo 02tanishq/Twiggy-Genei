@@ -108,3 +108,26 @@ def test_order_stream_is_private(app_client, db):
     assert events(r.text) == [("error", events(r.text)[0][1])]
     assert events(r.text)[0][1]["error"] == "NOT_FOUND"
     assert app_client.get(f"/api/orders/{order_id}/stream").status_code == 401
+
+
+# ---------- time-of-day suggestions ----------
+
+
+@pytest.mark.parametrize(
+    ("hour", "meal"),
+    [
+        (4, "late-night"),
+        (5, "breakfast"),
+        (11, "lunch"),
+        (16, "evening snack"),
+        (20, "dinner"),
+        (23, "late-night"),
+    ],  # fmt: skip
+)
+def test_meal_follows_the_clock_in_india(hour, meal):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.services.suggestions import meal_now
+
+    assert meal_now(datetime(2026, 12, 24, hour, 30, tzinfo=ZoneInfo("Asia/Kolkata")))[0] == meal

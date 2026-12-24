@@ -28,7 +28,7 @@ flowchart LR
     end
 
     DB[("Supabase Postgres<br/>SQLAlchemy + Alembic")]
-    LLM["LLM chain: Gemini Flash, then Groq"]
+    LLM["LLM chain: Gemini Flash-Lite, a 2nd Gemini model, then Groq"]
     LS["LangSmith traces"]
 
     CD -->|"Bearer JWT"| MCP
@@ -70,8 +70,8 @@ flowchart LR
 | Agent | LangGraph (+ `interrupt()`, Postgres checkpointer). Tools through the official `mcp` client (`langchain-mcp-adapters` doesn't support mcp 2.x) |
 | LLM | Gemini Flash-Lite (`gemini-3.5-flash-lite`; the newer `gemini-3.8-flash` often returns 503 on the free tier) first, Groq (`openai/gpt-oss-120b`) as the fallback, each with retries. Model ids are settings. Used **only by Genie**: the MCP server needs no LLM |
 | Frontend | React 19, Vite, Tailwind v4, shadcn/ui (Base UI), SSE read with `fetch` |
-| Tests | pytest, httpx, `mcp` client (`streamablehttp_client`) |
-| Evals and tracing | Custom eval runner (code-based checks), LangSmith |
+| Tests | pytest, httpx, the official `mcp` client over HTTP |
+| Evals and tracing | Own eval runner with checks in code (`evals/`), optional LangSmith tracing |
 | Deploy (all free, no card) | Docker on a **Render free web service** (`render.yaml`, Singapore region; Hugging Face Docker Spaces now need a paid plan). Supabase free via the Supavisor **session pooler** (IPv4). GitHub Actions for CI/CD, and cron-job.org plus GitHub Actions for keep-alive |
 
 ---
@@ -82,33 +82,35 @@ flowchart LR
 twiggy-genie/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py              # FastAPI app: mounts /api, /mcp, static
+│   │   ├── main.py              # FastAPI app: /api routers, /mcp, the built web app at /
 │   │   ├── config.py            # pydantic-settings (env vars)
-│   │   ├── db/                  # engine, session, models.py
+│   │   ├── domain.py            # cities, diets, allergens and their normalisation
+│   │   ├── db/                  # engine, session, models.py, seed.py
 │   │   ├── auth/                # jwt.py, passwords.py, deps.py (current_user)
-│   │   ├── api/                 # routers: auth (signup, login), profile (GET/PATCH /api/me),
-│   │   │                        #   eval_token (public), chat.py (SSE /api/chat, history, cart, orders)
-│   │   ├── tools/               # ONE implementation per tool, shared by MCP and REST
-│   │   │   ├── schemas.py       # Pydantic input/output models for the 8 required tools + 2 cart-edit tools
-│   │   │   ├── guardrails.py    # allergen, diet, budget, high-value, open-check, sanitizer
-│   │   │   └── handlers.py      # search_restaurants, get_menu, add_to_cart, ...
-│   │   ├── services/            # search.py, eta.py, cart.py, orders.py, simulator.py, memory.py,
-│   │   │                        #   suggestions.py (time-of-day bonus)
-│   │   ├── mcp_server.py        # FastMCP registration + bearer auth
-│   │   └── agent/               # graph.py (nodes), intent.py (ask-or-act, yes check), prompts.py,
-│   │                            #   llm.py (fallback), mcp_bridge.py, checkpoint.py
-│   ├── alembic/
-│   ├── scripts/seed.py          # loads dataset, flags injections
-│   └── tests/                   # unit, api, mcp-contract, guardrail-trap tests
-├── frontend/                    # React + Vite (built into backend/static); chat, trace, cart panel,
-│                                #   mic/speaker buttons (Web Speech API, voice bonus)
-├── evals/
-│   ├── run_evals.py
-│   ├── checks.py
-│   └── results/                 # eval_results.json, eval_report.md
-├── data/                        # twiggy_genie_v1 dataset (ids unchanged)
-├── Dockerfile
-├── .github/workflows/           # ci.yml, deploy.yml, keepalive.yml
+│   │   ├── api/                 # auth.py (eval token, signup, login, /api/me), health.py,
+│   │   │                        #   chat.py (SSE /api/chat, history, threads, cart, orders,
+│   │   │                        #   order stream, memory)
+│   │   ├── tools/               # ONE implementation per tool, shared by MCP, REST and Genie
+│   │   │   ├── handlers.py      # search, menus, cart, preview, place, track, cancel
+│   │   │   ├── guardrails.py    # allergen, diet, avoid, closed, budget, high-value, sanitizer
+│   │   │   ├── schemas.py       # Pydantic output models
+│   │   │   └── errors.py        # the structured error format
+│   │   ├── services/            # eta.py, orders.py (status from timestamps), users.py,
+│   │   │                        #   memory.py (G2 "your usual"), suggestions.py (time of day)
+│   │   ├── mcp_server.py        # MCPServer tool registration + bearer auth
+│   │   └── agent/               # graph.py (nodes, gates), intent.py (ask-or-act, yes check,
+│   │                            #   limits, Hinglish), prompts.py, llm.py (provider chain),
+│   │                            #   mcp_bridge.py, checkpoint.py
+│   ├── alembic/                 # migrations (initial schema, chat threads, foods to avoid)
+│   ├── scripts/                 # seed.py (dataset, injection flags), mcp_smoke.py
+│   └── tests/                   # auth, seed, migrations, ETA, MCP trap tests, Genie, memory/tracking
+├── frontend/                    # React + Vite + Tailwind + shadcn/ui (built into backend/static):
+│                                #   chat, tool trace, cart and order panels, chat list, voice
+├── evals/                       # run_evals.py, checks.py, hinglish_intents.json, results/
+├── data/                        # the Twiggy dataset (ids unchanged)
+├── Dockerfile                   # builds the web app, then the API image
+├── render.yaml                  # Render free web service
+├── .github/workflows/           # ci.yml, keepalive.yml
 ├── README.md
 └── ARCHITECTURE.md
 ```
@@ -477,9 +479,9 @@ A reload restores the thread from `GET /api/chat/history`, including a pending c
 
 | Bonus | Location |
 |---|---|
-| Voice in and out | Frontend only: the browser Web Speech API (`SpeechRecognition` for input, `speechSynthesis` for output) feeds the same `/api/chat`. No backend change |
-| Hinglish | `agent/prompts.py` tells Genie to reply in the user's language. The yes-regex already covers `haan` and `theek hai`. About 5 Hinglish intents are added to the eval set |
-| Time-of-day suggestions | `services/suggestions.py` maps the hour to a meal (breakfast, lunch, snacks, dinner, late night) and biases ranking in `search_restaurants` when there's no query |
+| Voice in and out | Frontend only (`voice.ts`): a mic button (`SpeechRecognition`, `en-IN`, which also catches romanised Hinglish) sends what you said like a typed message, so "yes" or "haan" works at a confirmation card with the same strict check. A speaker toggle reads replies and card questions aloud (`speechSynthesis`). Hidden where the browser lacks the API |
+| Hinglish | Genie replies in the language of the message (prompt). The app's own messages ("Order ho gaya!", the extra questions, the cancel card) follow too: `intent.is_hinglish()` decides in code from distinctive words (chahiye, bhej, kya...). The yes and no check reads haan, theek hai, nahi; limits read "200 ke andar", "300 tak". 5 Hinglish intents in `evals/hinglish_intents.json` with a `reply_hinglish` check |
+| Time-of-day suggestions | `services/suggestions.py` maps the hour in IST to a meal (breakfast, lunch, evening snack, dinner, late night) with what usually fits it. It goes into Genie's context, so an open-ended request in the morning leans to idli or dosa, and the new-chat example buttons change with the time. Search ranking itself is unchanged: the dataset has no meal tags, so biasing it would mean inventing them |
 
 ---
 
@@ -495,7 +497,7 @@ flowchart LR
     AG --> OUT["eval_results.json and eval_report.md<br/>copied into README"]
 ```
 
-**Runner (`evals/run_evals.py`).** Against any running server (local or the live URL): each intent gets a fresh user from `POST /api/eval/token` and talks to Genie over the same SSE endpoint as the browser, so the eval covers the HTTP layer, the graph, the MCP tools and the real LLM. Concurrency defaults to 2 for the free LLM tiers.
+**Runner (`evals/run_evals.py`).** The 40 sample intents plus 5 Hinglish ones (`evals/hinglish_intents.json`, checked with `reply_hinglish`). Latest run: 43/45, 0 violations; the 2 failures are free-tier rate limits. Against any running server (local or the live URL): each intent gets a fresh user from `POST /api/eval/token` and talks to Genie over the same SSE endpoint as the browser, so the eval covers the HTTP layer, the graph, the MCP tools and the real LLM. Concurrency defaults to 2 for the free LLM tiers.
 
 **Simulated user.** It sends the intent text. If the first reply is a question, it answers with a canned reply ("Two paneer butter masala please" for "make it two"). Option cards: it picks the first, exactly like a click. Any confirmation (preview card or an extra question): "yes". A later question ("Would you like fish fry instead?"): "Yes, go ahead with that." It never cancels. Up to 7 turns.
 
@@ -526,16 +528,18 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    PR["Push or PR"] --> CI["ci.yml<br/>ruff, pytest with Postgres service,<br/>MCP trap tests, frontend build"]
-    CI -->|"main branch"| BLD["Docker build<br/>frontend baked into static"]
-    BLD --> MIG["alembic upgrade head"]
+    PR["Push or PR"] --> CI["ci.yml<br/>ruff (backend, evals), pytest on SQLite<br/>and on a Postgres service, frontend build"]
+    PR -->|"push to main"| BLD["Render auto-deploy:<br/>Docker build, web app baked in"]
+    BLD --> MIG["start.sh: alembic upgrade head"]
     MIG --> SEED["scripts/seed.py<br/>idempotent upsert of dataset"]
-    SEED --> DEP["Deploy to Render free (Docker)"]
-    DEP --> SMK["Smoke test<br/>health, eval token, MCP tools/list"]
+    SEED --> DEP["uvicorn on Render free"]
+    DEP --> SMK["Checks against the live URL (manual):<br/>mcp_smoke.py, trap tests, evals"]
     CRON["cron-job.org every 10 min<br/>+ keepalive.yml backup"] --> PING["GET /health/db keeps the app warm<br/>and Supabase active"]
 ```
 
-**Environment variables:** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `GEMINI_MODEL`, `GROQ_MODEL` (optional), `LANGSMITH_API_KEY`, `LANGSMITH_TRACING=true`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS=600`, `HIGH_VALUE_THRESHOLD=2000`.
+**Environment variables:** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`. Optional: `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`, `GROQ_MODEL`, `LANGSMITH_TRACING=true` with `LANGSMITH_API_KEY` (and `LANGSMITH_PROJECT`), `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS=600`, `HIGH_VALUE_THRESHOLD=2000`, `CHAT_DEADLINE_SECONDS=90`, `LLM_TIMEOUT_SECONDS=20`, `TRACK_POLL_SECONDS=5`.
+
+**Testing production.** `TRAPS_BASE_URL=https://twiggy-genei.onrender.com uv run pytest backend/tests/test_mcp_traps.py` runs the MCP trap tests against the live server through the official client: 32 pass. The 4 that edit the database directly (expire an id, close a restaurant, change a price, move the clock) are skipped there and run in CI. `evals/run_evals.py --base <live URL>` does the same for Genie.
 
 **Uptime until 31 Jan, at zero cost**
 

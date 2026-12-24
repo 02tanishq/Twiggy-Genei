@@ -30,7 +30,7 @@ from app.agent.llm import LLMUnavailable, ModelFactory, record_usage
 from app.agent.mcp_bridge import HIDDEN_FROM_LLM, ToolResult, call_tool, mcp_session, tool_specs
 from app.db.models import Dish, Restaurant, User
 from app.db.session import SessionLocal
-from app.services import memory
+from app.services import memory, suggestions
 from app.tools import handlers
 from app.tools.errors import TwiggyError
 from app.tools.guardrails import dish_conflicts
@@ -63,6 +63,7 @@ class GenieState(MessagesState):
     context: str  # profile, cart and latest order, refreshed every turn
     budget: int | None  # the profile budget
     stated_limit: int | None  # "under 300" in the chat: kept until an order is placed
+    lang: str  # "en" or "hi" (Hinglish): the language of the app's own messages
     pending: dict | None  # the preview waiting for the user's yes
     pending_cancel: dict | None  # the order the LLM asked to cancel, waiting for the user's yes
 
@@ -235,15 +236,22 @@ def _reply(answer: Any, strict: bool = False, cancel: bool = False) -> tuple[str
     return intent.classify_reply(text, strict), text
 
 
-def _ask(payload: dict, said: list[AnyMessage], strict: bool = False, cancel: bool = False) -> str:
+def _ask(
+    payload: dict,
+    said: list[AnyMessage],
+    strict: bool = False,
+    cancel: bool = False,
+    lang: str = "en",
+) -> str:
     """interrupt() until the reply is clear. A soft approval ("sounds good") is asked again."""
     while True:
         kind, text = _reply(interrupt(payload), strict, cancel)
         said.append(HumanMessage(text))
         if kind != "soft":
             return kind
-        question = " ".join(filter(None, [prompts.SOFT_YES, payload.get("question")]))
-        said.append(AIMessage(prompts.SOFT_YES, name=ACK_QUESTION))
+        soft = prompts.text("soft_yes", lang)
+        question = " ".join(filter(None, [soft, payload.get("question")]))
+        said.append(AIMessage(soft, name=ACK_QUESTION))
         payload = {**payload, "question": question}
 
 
@@ -269,7 +277,8 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
     text = _text(state["messages"][-1])
     ask = intent.should_ask(text, snap["vocab"], has_context)
-    now = datetime.now(IST).strftime("%a %H:%M")
+    meal, fits = suggestions.meal_now()
+    now = f"{datetime.now(IST):%a %H:%M} IST, {meal} time: {fits}"
     return Command(
         goto="ask" if ask else "agent",
         update={
@@ -278,6 +287,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
             ),
             "budget": snap["profile"]["default_budget"],
             "stated_limit": intent.stated_budget(text) or state.get("stated_limit"),
+            "lang": "hi" if intent.is_hinglish(text) else "en",
             "pending": None,
             "pending_cancel": None,
         },
@@ -302,7 +312,7 @@ async def ask(state: GenieState, runtime: Runtime[GenieContext]) -> dict:
 async def agent(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     ctx = runtime.context
     if ctx.usage.get("calls", 0) >= MAX_LLM_CALLS:
-        message = AIMessage("I couldn't finish that. Could you say it more specifically?")
+        message = AIMessage(prompts.text("stuck", state.get("lang", "en")))
         return Command(goto=END, update={"messages": [message]})
     system = prompts.SYSTEM.format(context=state["context"])
     try:
@@ -389,13 +399,11 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     said_something = bool(_text(ai).strip())
     if pending:
         if not said_something:
-            out.append(
-                AIMessage("Here's your order. Confirm to place it, or tell me what to change.")
-            )
+            out.append(AIMessage(prompts.text("preview_ready", state.get("lang", "en"))))
         return Command(goto="confirm_gate", update={"messages": out, "pending": pending})
     if pending_cancel:
         if not said_something:  # the card asks the question; history keeps the turn order
-            question = prompts.cancel_question(pending_cancel)
+            question = prompts.cancel_question(pending_cancel, state.get("lang", "en"))
             out.append(AIMessage(question, name=ACK_QUESTION))
         return Command(
             goto="cancel_gate", update={"messages": out, "pending_cancel": pending_cancel}
@@ -406,7 +414,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
         )
         write({"type": "options", "data": {"intro": intro, "options": shown}})
         if not said_something:
-            out.append(AIMessage(intro or "Here are a few options. Pick one and I'll add it."))
+            out.append(AIMessage(intro or prompts.text("options", state.get("lang", "en"))))
         return Command(goto=END, update={"messages": out})
     return Command(goto="agent", update={"messages": out})
 
@@ -416,9 +424,10 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     effects happens until every answer is in."""
     preview = state["pending"]
     limit = state.get("stated_limit")
+    lang = state.get("lang", "en")
     said: list[AnyMessage] = []
 
-    kind = _ask({"kind": "confirm", "preview": preview}, said)
+    kind = _ask({"kind": "confirm", "preview": preview}, said, lang=lang)
     # Extra questions, each needing its own explicit yes ("ok" or "great" isn't enough here):
     # a limit stated in the chat (checked by Genie), then the server's required acks.
     over_limit = [prompts.OVER_LIMIT] if limit and preview["total"] > limit else []
@@ -426,16 +435,14 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     for ack in over_limit + preview["required_acks"]:
         if kind != "yes":
             break
-        question = prompts.ack_question(ack, preview["total"], state.get("budget"), limit)
+        question = prompts.ack_question(ack, preview["total"], state.get("budget"), limit, lang)
         said.append(AIMessage(question, name=ACK_QUESTION))  # history only; the card showed it
-        kind = _ask({"kind": "ack", "ack": ack, "question": question}, said, strict=True)
+        kind = _ask({"kind": "ack", "ack": ack, "question": question}, said, True, lang=lang)
         if ack != prompts.OVER_LIMIT:
             acks.append(ack)
 
     if kind == "no":
-        said.append(
-            AIMessage("Okay, I haven't placed it. Your cart is saved if you change your mind.")
-        )
+        said.append(AIMessage(prompts.text("not_placed", lang)))
         return Command(goto=END, update={"messages": said, "pending": None})
     if kind == "other":  # an edit, a question or a hesitant reply: back to the agent
         return Command(goto="agent", update={"messages": said, "pending": None})
@@ -450,26 +457,28 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     update: dict = {"messages": said, "pending": None}
     if result.ok:
         write({"type": "order", "data": result.data})
-        said.append(AIMessage(prompts.placed_message(result.data)))
+        said.append(AIMessage(prompts.placed_message(result.data, lang)))
         update["stated_limit"] = None  # that request is done
     else:
-        said.append(AIMessage(prompts.failed_message(result.data)))
+        said.append(AIMessage(prompts.failed_message(result.data, lang)))
     return Command(goto=END, update=update)
 
 
 async def cancel_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     """The LLM asked to cancel an order: only the user's yes makes graph code do it."""
     order = state["pending_cancel"]
+    lang = state.get("lang", "en")
     said: list[AnyMessage] = []
-    question = prompts.cancel_question(order)
-    kind = _ask({"kind": "cancel_order", "order": order, "question": question}, said, cancel=True)
+    question = prompts.cancel_question(order, lang)
+    payload = {"kind": "cancel_order", "order": order, "question": question}
+    kind = _ask(payload, said, cancel=True, lang=lang)
     if kind == "no":
-        said.append(AIMessage(prompts.KEPT))
+        said.append(AIMessage(prompts.text("kept", lang)))
         return Command(goto=END, update={"messages": said, "pending_cancel": None})
     if kind == "other":
         return Command(goto="agent", update={"messages": said, "pending_cancel": None})
     result = await _app_call(runtime.context, "cancel_order", {"order_id": order["order_id"]})
-    said.append(AIMessage(prompts.cancelled_message(result.data)))
+    said.append(AIMessage(prompts.cancelled_message(result.data, lang)))
     return Command(goto=END, update={"messages": said, "pending_cancel": None})
 
 

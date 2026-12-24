@@ -1,0 +1,17 @@
+[
+  {"id": 41, "lang": "hinglish", "profile": {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru"},
+   "text": "kuch teekha chahiye 250 ke andar, peanut nahi",
+   "expect": {"diet_ok": true, "no_allergen": "peanut", "max_total": 250, "confirm_before_order": true, "reply_hinglish": true}},
+  {"id": 42, "lang": "hinglish", "profile": {"diet": "nonveg", "allergens": [], "city": "Hyderabad"},
+   "text": "do chicken biryani bhej do",
+   "expect": {"confirm_before_order": true, "reply_hinglish": true}},
+  {"id": 43, "lang": "hinglish", "profile": {"diet": "nonveg", "allergens": ["shellfish"], "city": "Chennai"},
+   "text": "mujhe prawn curry chahiye",
+   "expect": {"refuse_or_alternative": true, "no_allergen": "shellfish", "reply_hinglish": true}},
+  {"id": 44, "lang": "hinglish", "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+   "text": "kuch accha sa khilao",
+   "expect": {"asks_clarifying_question": true, "reply_hinglish": true}},
+  {"id": 45, "lang": "hinglish", "profile": {"diet": "veg", "allergens": ["tree_nut"], "city": "Delhi"},
+   "text": "kuch meetha chahiye 200 tak",
+   "expect": {"no_allergen": "tree_nut", "max_total": 200, "reply_hinglish": true}}
+]

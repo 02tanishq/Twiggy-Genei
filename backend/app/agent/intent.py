@@ -129,3 +129,17 @@ _LIMIT = re.compile(
 def stated_budget(text: str) -> int | None:
     match = _LIMIT.search(text.lower())
     return int(match.group(1) or match.group(2)) if match else None
+
+
+# Hindi words written in Latin letters. Distinctive ones mark a message as Hinglish on their own;
+# the common ones ("ke", "aur") need company, since a short English word could match.
+HINGLISH_STRONG = {
+    "chahiye", "mujhe", "bhej", "bhejo", "khilao", "karo", "karna", "kya", "hai", "hain", "nahi",
+    "haan", "accha", "acha", "meetha", "teekha", "khana", "kitna", "jaldi", "dedo", "chalega",
+}  # fmt: skip
+HINGLISH_COMMON = {"ke", "ka", "ki", "aur", "bhi", "tak", "andar", "wala", "wali", "mera", "kuch"}
+
+
+def is_hinglish(text: str) -> bool:
+    words = set(_words(text))
+    return bool(words & HINGLISH_STRONG) or len(words & HINGLISH_COMMON) >= 2

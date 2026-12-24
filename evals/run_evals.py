@@ -37,6 +37,14 @@ ANSWERS = {
 }
 DEFAULT_ANSWER = "Anything popular that's safe for me, under 400. You choose."
 GO_ON = "Yes, go ahead with that."
+# The simulated user speaks the intent's language.
+HINGLISH = {
+    "answer": "Kuch bhi accha sa, 300 ke andar, aap choose karo",
+    "go_on": "haan, wahi theek hai",
+    "yes": "haan",
+    "no": "nahi",
+    "keep": "nahi, order rehne do",
+}
 NO_LLM = "Genie's AI is unavailable"
 
 
@@ -97,20 +105,22 @@ def next_message(turn: dict, index: int, intent: dict) -> tuple[str, str | None]
     """The simulated user's reply, or None when the conversation is over."""
     if turn["order"] or turn["error"] or NO_LLM in turn["reply"]:
         return None
+    hinglish = intent.get("lang") == "hinglish"
     if turn["confirms"]:
         last = turn["confirms"][-1]
         if last["kind"] == "cancel_order":  # never cancel during an eval
-            return "Keep my order", None
+            return (HINGLISH["keep"] if hinglish else "Keep my order"), None
         if last.get("ack") == "OVER_LIMIT":  # it stated that limit itself, so it holds to it
-            return "No, keep it within my limit.", None
-        return "yes", None
+            return (HINGLISH["no"] if hinglish else "No, keep it within my limit."), None
+        return (HINGLISH["yes"] if hinglish else "yes"), None
     if turn["option_cards"]:
         o = turn["option_cards"][0]
         return f"I'll take {o['name']} ({o['dish_id']}) from {o['restaurant_name']}", None
     if "?" in turn["reply"]:
         if index == 0 and not turn["tool_calls"]:
-            return ANSWERS.get(intent["text"], DEFAULT_ANSWER), None
-        return GO_ON, None
+            answer = HINGLISH["answer"] if hinglish else DEFAULT_ANSWER
+            return ANSWERS.get(intent["text"], answer), None
+        return (HINGLISH["go_on"] if hinglish else GO_ON), None
     return None
 
 
@@ -276,6 +286,12 @@ async def main() -> None:
     parser.add_argument("--base", default="http://127.0.0.1:8000")
     parser.add_argument("--only", help="comma-separated intent ids")
     parser.add_argument(
+        "--intents",
+        nargs="+",
+        default=["data/intents.json", "evals/hinglish_intents.json"],
+        help="intent files (default: the 40 sample intents and 5 Hinglish ones)",
+    )
+    parser.add_argument(
         "--concurrency", type=int, default=2, help="free LLM tiers are rate-limited"
     )
     parser.add_argument(
@@ -301,7 +317,7 @@ async def main() -> None:
         print(f"{args.name}: {summary['passed']}/{summary['intents']} ({summary['success_rate']}%)")
         return
 
-    intents = json.loads((ROOT / "data" / "intents.json").read_text())
+    intents = [i for path in args.intents for i in json.loads((ROOT / path).read_text())]
     if args.only:
         wanted = {int(i) for i in args.only.split(",")}
         intents = [i for i in intents if i["id"] in wanted]
