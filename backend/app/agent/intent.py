@@ -67,19 +67,30 @@ def dish_words(db: Session) -> frozenset[str]:
     return _dish_words
 
 
+# Handing the choice to Genie ("kuch bhi", "surprise me", "suggest something") is something to
+# act on: it shows options that fit the time and weather.
+_DELEGATE = re.compile(
+    r"\b(?:anything|surprise me|you (?:choose|pick|decide)|recommend|suggest|kuch bhi|koi bhi"
+    r"|(?:aap|tum|tu) (?:hi )?(?:batao|bataiye|bata|decide|choose|chuno))\b"
+)
+
+
+def actionable(text: str, vocab: frozenset[str]) -> bool:
+    """The message names food, a limit or an action, or hands the choice to Genie."""
+    lower = text.lower()
+    words = set(_words(text))
+    return bool(words & (SIGNAL_WORDS | vocab) or _BUDGET.search(lower) or _DELEGATE.search(lower))
+
+
 def should_ask(text: str, vocab: frozenset[str], has_context: bool) -> bool:
     """True when the message gives nothing to act on and there's nothing to resolve it against.
 
     "something nice" or "make it two" in a new chat with an empty cart: ask one question.
-    With a cart, an order or earlier turns, the agent resolves it ("make it two" = the dish just
-    discussed), and a reply to our question is never asked about again.
+    With something in the cart, an order on its way or an earlier request in this chat, the agent
+    resolves it ("make it two" = the dish just discussed), and a reply to our question is never
+    asked about again.
     """
-    if has_context:
-        return False
-    words = set(_words(text))
-    if words & (SIGNAL_WORDS | vocab) or _BUDGET.search(text.lower()):
-        return False
-    return True
+    return not has_context and not actionable(text, vocab)
 
 
 # Explicit approval. OK_WORDS count as yes at the first confirmation only; SOFT words never place

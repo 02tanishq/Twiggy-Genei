@@ -62,7 +62,12 @@ _LIMIT = re.compile(
     r"(?!\s*(?:min|mins|minutes?|hrs?|hours?|km))"
     r"|(\d{2,5})\s*(?:₹|rs\.?|rupees?)?\s*(?:ke andar|tak|se kam)"
 )
-_MILD = re.compile(r"\b(?:not spicy|no spice|non[- ]spicy|mild|kam teekha|less spicy)\b")
+# Checked before _SPICY: "kam teekhe", "not too spicy" and "teekha nahi" ask for less spice.
+_MILD = re.compile(
+    r"\b(?:not (?:too |very |that |so )?spicy|no spice|non[- ]spicy|mild|less spic[ey]"
+    r"|kam (?:spicy|teekh[aeiy]|mirch)|(?:spicy|teekh[aeiy]|mirch) (?:nahi|nahin|nhi|mat)"
+    r"|bina mirch)\b"
+)
 _SPICY = re.compile(r"\b(?:spicy|teekha|teekhe|hot)\b")
 _NUM = r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|chaar|char|paanch)"
 _QTY_MAKE = re.compile(rf"\bmake (?:it|that)\s+{_NUM}\b")  # "make it two", "make that 3"

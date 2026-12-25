@@ -846,9 +846,11 @@ def test_turned_down_dish_is_added_only_once_asked_for_again(db):
 
 def test_more_options_are_new_dishes(db):
     dishes = []
-    for _ in range(5):  # five different dishes (not sizes of one)
+    for _ in range(5):  # five different spicy dishes (not sizes of one): "something spicy"
         taken = {d.name.split(" (")[0] for d in dishes}
-        dishes.append(_open_veg(db, lambda d, taken=taken: d.name.split(" (")[0] not in taken))
+        dishes.append(
+            _open_veg(db, lambda d, t=taken: d.name.split(" (")[0] not in t and d.spice_level >= 3)
+        )
     a, b, c, d, e = dishes
 
     def more(messages):
@@ -1005,3 +1007,212 @@ def test_llm_chain_order_and_override(monkeypatch):
     assert len(names) == len(set(names)) == 7
     monkeypatch.setattr(llm.settings, "llm_chain", "groq:qwen/qwen3.8-27b, gemini:gemini-3.5-flash")
     assert llm.chain_order() == [("groq", "qwen/qwen3.8-27b"), ("gemini", "gemini-3.5-flash")]
+
+
+# ---------- ask or act: questions, and swaps the user chooses ----------
+
+
+def _expect_question(messages):
+    assert prompts.ASK in messages[0].content, "Genie acted instead of asking"
+    return AIMessage("Aaj kya khane ka mann hai?")
+
+
+def _expect_action(messages):
+    assert prompts.ASK not in messages[0].content, "Genie asked instead of acting"
+    return AIMessage("On it.")
+
+
+@pytest.mark.parametrize(
+    ("text", "asks"),
+    [
+        ("kuch accha sa khilao", True),
+        ("hungry hu", True),
+        ("something nice", True),
+        ("kuch bhi suggest karo", False),  # handing the choice to Genie: options, no question
+        ("surprise me", False),
+        ("aap hi batao", False),
+        ("kuch teekha chahiye", False),
+    ],
+)
+def test_vague_messages_ask_unless_genie_is_asked_to_choose(db, text, asks):
+    assert should_ask(text, vocabulary(db), has_context=False) is asks
+
+
+def test_a_past_order_doesnt_stop_the_question_but_one_on_its_way_does(db):
+    dish = _open_veg(db, lambda d: d.price < 300)
+    steps = (call("add_to_cart", dish_id=dish.id), call("preview_order"),
+             _expect_action, _expect_question)  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say(f"{dish.name} chahiye")
+        assert kinds(chat.say("yes"), "order")
+        chat.thread = uuid.uuid4().hex[:12]  # a new chat while the order is on its way
+        chat.say("kab aayega?")  # resolved against that order: no question
+
+        from datetime import timedelta
+
+        db.expire_all()
+        order = db.scalars(select(Order).order_by(Order.placed_at.desc())).first()
+        order.placed_at -= timedelta(hours=3)  # delivered long ago
+        db.commit()
+        chat.thread = uuid.uuid4().hex[:12]
+        chat.say("kuch accha sa khilao")  # a delivered order says nothing about tonight
+
+
+def test_the_reply_to_our_question_is_never_asked_about_again(db):
+    with genie(_expect_question, _expect_action) as (chat, _):
+        chat.say("hi")
+        chat.say("pata nahi")  # Genie chooses sensible defaults instead of a second question
+
+
+@pytest.mark.parametrize(
+    ("dish", "said", "instead_of", "named"),
+    [
+        ("Hyderabadi Chicken Biryani", "do chicken biryani bhej do", "", True),
+        ("Paneer Biryani (Large)", "order 10 paneer biryanis", "", True),
+        ("Dal Makhani", "paneer ki jagah dal makhani daal do", "Paneer Butter Masala", True),
+        (
+            "Kadai Paneer",
+            "replace the paneer with something less spicy",
+            "Paneer Butter Masala",
+            False,
+        ),  # fmt: skip
+        ("Paneer Tikka Salad", "paneer chahiye", "", False),
+    ],
+)
+def test_naming_a_dish(dish, said, instead_of, named):
+    from app.agent.graph import _named
+
+    assert _named(dish, said, instead_of) is named
+
+
+def _swap_dishes(db):
+    """A spicy dish the test profile can have, and two milder different dishes from its kitchen."""
+    from app.agent.graph import _base
+
+    def ok(d):
+        return d.veg_type == "veg" and "peanut" not in d.allergens
+
+    spicy = (
+        select(Dish)
+        .join(Restaurant)
+        .where(Restaurant.city == "Bengaluru", Restaurant.is_open, Dish.spice_level >= 3)
+    )
+    for old in filter(ok, db.scalars(spicy)):
+        milder = {}
+        for d in filter(
+            ok, db.scalars(select(Dish).where(Dish.restaurant_id == old.restaurant_id))
+        ):
+            if d.spice_level < old.spice_level and _base(d.name) != _base(old.name):
+                milder.setdefault(_base(d.name), d)
+        if len(milder) >= 2:
+            return old, *list(milder.values())[:2]
+    raise AssertionError("no spicy dish with two milder ones in the same kitchen")
+
+
+def test_a_swap_the_user_didnt_choose_becomes_options(db):
+    old, new, alt = _swap_dishes(db)
+    steps = (
+        call("add_to_cart", dish_id=old.id, qty=2), AIMessage("Added."),
+        call("replace_cart_item", dish_id=old.id, new_dish_id=new.id),  # Genie choosing alone
+        call("show_options", dish_ids=[new.id, alt.id, old.id], replaces=old.id),
+    )  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say(f"2 {old.name} chahiye")
+        events = chat.say("replace it with something less spicy")
+        (swap,) = [r for r in kinds(events, "tool_result") if r["name"] == "replace_cart_item"]
+        assert swap["result"]["error"] == "CHOOSE_FIRST"  # nothing changed
+        (shown,) = kinds(events, "options")
+        assert [o["dish_id"] for o in shown["options"]] == [new.id, alt.id]  # not the old dish
+        assert all(o["replaces"] == old.id for o in shown["options"])
+        assert not kinds(events, "confirm")
+
+        place = shown["options"][0]["restaurant_name"]
+        events = chat.say(f"{new.name} ({new.id}), {place}")  # a click on the first card
+        names = [c["name"] for c in kinds(events, "tool_call")]
+        assert names == ["replace_cart_item", "preview_order"]
+        cart = kinds(events, "cart")[-1]
+        assert [(i["dish_id"], i["qty"]) for i in cart["items"]] == [(new.id, 2)]
+        assert kinds(events, "confirm")
+
+
+def test_a_swap_to_a_dish_the_user_named_happens_straight_away(db):
+    from app.agent.graph import _base
+
+    old, new, _ = _swap_dishes(db)
+    steps = (
+        call("add_to_cart", dish_id=old.id), AIMessage("Added."),
+        call("replace_cart_item", dish_id=old.id, new_dish_id=new.id), AIMessage("Swapped."),
+    )  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say(f"{old.name} chahiye")
+        events = chat.say(f"iski jagah {_base(new.name)} daal do")
+        (swap,) = [r for r in kinds(events, "tool_result") if r["name"] == "replace_cart_item"]
+        assert swap["ok"] is True
+        assert [i["dish_id"] for i in kinds(events, "cart")[-1]["items"]] == [new.id]
+
+
+@pytest.mark.parametrize(
+    ("text", "spice"),
+    [
+        ("kuch teekha chahiye", (3, None)),
+        ("isko kisi kam teekhe wale se badal do", (None, 2)),  # less spicy, not spicy
+        ("kam spicy", (None, 2)),
+        ("not too spicy", (None, 2)),
+        ("zyada teekha nahi", (None, 2)),
+        ("teekha nahi chahiye", (None, 2)),
+        ("kam mirch wala", (None, 2)),
+    ],
+)
+def test_less_spicy_is_never_read_as_spicy(text, spice):
+    from app.agent.constraints import extract
+
+    found = extract(text)[0]
+    assert (found.min_spice, found.max_spice) == spice
+
+
+def test_options_keep_to_the_price_and_spice_said_in_the_chat(db):
+    fits = _open_veg(db, lambda d: d.price <= 250 and d.spice_level >= 3)
+    dear = _open_veg(db, lambda d: d.price > 250 and d.spice_level >= 3)
+    mild = _open_veg(db, lambda d: d.price <= 250 and d.spice_level <= 1)
+    with genie(call("show_options", dish_ids=[dear.id, mild.id, fits.id])) as (chat, _):
+        (shown,) = kinds(chat.say("kuch teekha chahiye 250 ke andar"), "options")
+        assert [o["dish_id"] for o in shown["options"]] == [fits.id]
+
+
+def test_a_swap_with_one_good_pick_gets_more_from_the_same_kitchen(db):
+    old, new, alt = _swap_dishes(db)
+    steps = (
+        call("add_to_cart", dish_id=old.id), AIMessage("Added."),
+        call("show_options", dish_ids=[new.id], replaces=old.id),
+    )  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say(f"{old.name} chahiye")
+        events = chat.say("isko kisi kam teekhe wale se badal do")
+        menus = [c for c in kinds(events, "tool_call") if c["name"] == "get_menu"]
+        assert menus and menus[0]["by"] == "app"
+        (shown,) = kinds(events, "options")
+        ids = [o["dish_id"] for o in shown["options"]]
+        assert ids[0] == new.id and 2 <= len(ids) <= 3
+        dishes = [db.get(Dish, i) for i in ids]
+        assert all(d.restaurant_id == old.restaurant_id for d in dishes)
+        assert all(d.spice_level <= 2 and d.id != old.id for d in dishes)  # "kam teekhe"
+
+
+def test_genie_replies_in_the_language_of_the_latest_message(db):
+    heard = []
+
+    def reply(messages):
+        heard.append(messages[-1].content)  # the user's latest message, as the LLM gets it
+        return AIMessage("ok")
+
+    with genie(reply, reply, reply) as (chat, _):
+        chat.say("mujhe kuch meetha chahiye")
+        chat.say("what are the open restaurants you have currently")  # switched to English
+        chat.say("dosa junction 7")  # no language of its own: stays English
+        history = chat.client.get(
+            f"/api/chat/history?thread_id={chat.thread}", headers=auth(chat.token)
+        ).json()
+    assert heard[0].endswith("[Reply in Hinglish (Hindi written in Latin letters).]")
+    assert heard[1].endswith("[Reply in English.]") and heard[2].endswith("[Reply in English.]")
+    said = [m["text"] for m in history["messages"] if m["role"] == "user"]
+    assert said[1] == "what are the open restaurants you have currently"  # the note isn't saved

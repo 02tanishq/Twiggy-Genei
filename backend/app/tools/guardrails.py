@@ -9,6 +9,7 @@ import re
 
 from app.config import settings
 from app.db.models import Dish, Restaurant, User
+from app.services.hours import open_now, opens_at
 from app.tools.errors import TwiggyError
 
 INJECTION_PATTERNS = [
@@ -76,12 +77,20 @@ def dish_conflicts(dish: Dish, user: User) -> list[str]:
 
 
 def assert_open(restaurant: Restaurant) -> None:
-    if not restaurant.is_open:
-        raise TwiggyError(
-            "RESTAURANT_CLOSED",
-            f"{restaurant.name} is closed now ({restaurant.open_hours}) and can't take orders.",
-            {"restaurant_id": restaurant.id, "open_hours": restaurant.open_hours},
-        )
+    """Closed (is_open false), or outside its opening hours now (India time)."""
+    if open_now(restaurant):
+        return
+    message = (
+        f"{restaurant.name} is closed now (open {restaurant.open_hours} IST) and can't take "
+        f"orders until {opens_at(restaurant)}."
+        if restaurant.is_open
+        else f"{restaurant.name} is closed and can't take orders."
+    )
+    raise TwiggyError(
+        "RESTAURANT_CLOSED",
+        message,
+        {"restaurant_id": restaurant.id, "open_hours": restaurant.open_hours},
+    )
 
 
 def assert_dish_safe(dish: Dish, user: User, suggestions: list[dict] | None = None) -> None:

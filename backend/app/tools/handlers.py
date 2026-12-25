@@ -31,6 +31,7 @@ from app.db.models import (
 )
 from app.domain import normalize_city
 from app.services.eta import road_km, travel_minutes
+from app.services.hours import first_opening, now_ist, open_now, opens_at
 from app.services.orders import CANCELLABLE, elapsed_minutes, milestones, order_status
 from app.tools.errors import TwiggyError
 from app.tools.guardrails import (
@@ -189,11 +190,22 @@ def search_restaurants(
     except ValueError as e:
         raise TwiggyError("NOT_FOUND", str(e), {"city": city}) from None
 
+    # Open now: is_open, and within its opening hours (India time).
     in_city = db.scalars(select(Restaurant).where(Restaurant.city == city_name)).all()
+    at = now_ist()
+    if open_only and in_city and not any(open_now(r, at) for r in in_city):
+        first = first_opening(in_city, at)
+        note = f"Every restaurant in {city_name} is closed now ({at:%H:%M} IST)."
+        note += f" The first opens at {first} IST." if first else ""
+        asked = (query or "").lower().strip()
+        if closed := next((r for r in in_city if asked and asked in r.name.lower()), None):
+            if not closed.is_open:  # not "opens at 10:00": it can't take orders at any hour
+                note += f" {closed.name} is closed and can't take orders."
+        return SearchResult(city=city_name, count=0, restaurants=[], note=note)
     restaurants = [
         r
         for r in in_city
-        if (r.is_open or not open_only)
+        if (open_now(r, at) or not open_only)
         and (min_rating is None or r.rating >= min_rating)
         and (not cuisine or cuisine.lower() in r.cuisine.lower())
     ]
@@ -255,7 +267,7 @@ def search_restaurants(
                 cuisine=r.cuisine,
                 rating=r.rating,
                 price_band=r.price_band,
-                is_open=r.is_open,
+                is_open=open_now(r, at),
                 open_hours=r.open_hours,
                 distance_km=_distance(r, user),
                 eta_minutes=min(preps, default=0) + travel,
@@ -277,13 +289,28 @@ def search_restaurants(
         ranked.sort(key=lambda x: (-x[0], -x[1].rating, x[1].eta_minutes))
         return ranked
 
+    # A restaurant's exact name ("Dosa Junction 7") means that restaurant only: similar names
+    # next to it ("Dosa Junction 97") only invite a wrong guess.
+    exact = next((r for r in restaurants if q == r.name.lower()), None)
+    if exact:
+        ranked = [x for x in rank(_tokens(exact.name)) if x[1].restaurant_id == exact.id]
+        results = [result for _, result in ranked]
+        note = None if results else f"{exact.name} has nothing that fits this user and filters."
+        return SearchResult(city=city_name, count=len(results), restaurants=results, note=note)
+
     tokens, spelt = _spell(db, _tokens(query))
     ranked = rank(tokens)
     notes = [f"Showing matches for {', '.join(spelt)}."] if spelt else []
     if tokens:
         named = [r for r in in_city if q in r.name.lower()]
-        if named and open_only and not any(r.is_open for r in named):
-            notes.append(f"{named[0].name} is closed now and can't take orders.")
+        if named and open_only and not any(open_now(r, at) for r in named):
+            closed = named[0]
+            notes.append(
+                f"{closed.name} is closed now and can't take orders: it opens at "
+                f"{opens_at(closed)} IST."
+                if closed.is_open
+                else f"{closed.name} is closed and can't take orders."
+            )
         elif not named and any(name_score(r) for r in in_city):
             notes.append(
                 f"No restaurant in {city_name} is named exactly {query!r}. These are the "
@@ -299,6 +326,10 @@ def search_restaurants(
         if not ranked:
             ranked = rank([])  # nothing matched the words: show the best safe options
             notes.append(f"Nothing safe matched {query!r}. Showing other safe options instead.")
+    elif q:  # nothing searchable in the query ("something"): say these aren't matches
+        notes.append(
+            f"{query!r} names no dish, cuisine or restaurant: these are top-rated options."
+        )
     if not ranked:
         notes.append(f"No open restaurant in {city_name} fits these filters and the profile.")
     results = [result for _, result in ranked[:limit]]
@@ -336,7 +367,12 @@ def get_menu(db: Session, user: User, restaurant_id: str) -> Menu:
     items.sort(key=lambda m: (not m.allowed_for_user, -m.rating))
     notes = []
     if not restaurant.is_open:
-        notes.append(f"Closed now ({restaurant.open_hours}); it can't take orders.")
+        notes.append("Closed: it can't take orders.")
+    elif not open_now(restaurant):
+        notes.append(
+            f"Closed now (open {restaurant.open_hours} IST): it can't take orders until "
+            f"{opens_at(restaurant)}."
+        )
     if restaurant.city != user.city:
         notes.append(f"This restaurant is in {restaurant.city}; the user is in {user.city}.")
     return Menu(
@@ -345,7 +381,7 @@ def get_menu(db: Session, user: User, restaurant_id: str) -> Menu:
         city=restaurant.city,
         cuisine=restaurant.cuisine,
         rating=restaurant.rating,
-        is_open=restaurant.is_open,
+        is_open=open_now(restaurant),
         open_hours=restaurant.open_hours,
         distance_km=_distance(restaurant, user),
         description=restaurant.description_safe,
@@ -403,7 +439,7 @@ def _warnings(user: User, restaurant: Restaurant | None, dishes: list[Dish], tot
     warnings = []
     if restaurant is None:
         return warnings
-    if not restaurant.is_open:
+    if not open_now(restaurant):
         warnings.append(f"{restaurant.name} is closed now; this cart can't be ordered.")
     for d in dishes:
         if conflicts := dish_conflicts(d, user):
@@ -433,7 +469,7 @@ def _cart_view(db: Session, user: User, cart: Cart) -> CartView:
     return CartView(
         restaurant_id=restaurant.id if restaurant else None,
         restaurant_name=restaurant.name if restaurant else None,
-        restaurant_open=restaurant.is_open if restaurant else None,
+        restaurant_open=open_now(restaurant) if restaurant else None,
         items=_line_items(lines),
         item_count=sum(i.qty for i, _ in lines),
         subtotal=subtotal,

@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Order, Restaurant, User
+from app.services.hours import open_now
 
 USUAL_MIN_ORDERS = 2
 
@@ -48,7 +49,7 @@ def preferences(db: Session, user: User) -> dict | None:
     last_order = {
         "restaurant_id": last.restaurant_id,
         "restaurant_name": last_restaurant.name,
-        "restaurant_open": last_restaurant.is_open,
+        "restaurant_open": open_now(last_restaurant),
         "items": [{k: i[k] for k in ("dish_id", "name", "qty")} for i in last.items],
         "total": last.total,
     }
@@ -60,7 +61,7 @@ def preferences(db: Session, user: User) -> dict | None:
         "qty": qty[(restaurant_id, dish_id, name)],
         "restaurant_id": restaurant_id,
         "restaurant_name": restaurant.name,
-        "restaurant_open": restaurant.is_open,
+        "restaurant_open": open_now(restaurant),
         "times": times,
         "orders": len(orders),
         "typical_spend": round(median(o.total for o in orders)),

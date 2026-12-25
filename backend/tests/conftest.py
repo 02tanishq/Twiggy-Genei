@@ -15,6 +15,7 @@ _DB_FILE = Path(tempfile.mkdtemp()) / "test.db"
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{_DB_FILE}"
 os.environ["JWT_SECRET"] = "test-secret-at-least-32-bytes-long-000000"
 os.environ["WEATHER_URL"] = ""  # no network in tests: the season stands in for the weather
+os.environ["CLOCK_IST"] = "20:00"  # 8 pm: within every listed restaurant's opening hours
 
 import uvicorn  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

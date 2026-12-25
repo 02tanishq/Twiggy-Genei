@@ -120,8 +120,9 @@ def build_mcp() -> MCPServer:
         description="Find restaurants in the user's city (or another city) with dishes that "
         "are safe for the user's diet and allergens. Matches dish, cuisine and restaurant "
         "names (fuzzy, so a slightly wrong name still finds the closest restaurants). Each "
-        "result lists matching_safe_dishes with price, spice and ETA. Closed restaurants "
-        "are hidden unless open_only=false.",
+        "result lists matching_safe_dishes with price, spice and ETA. Restaurants take orders "
+        "only during their open_hours (India time): ones closed now are hidden unless "
+        "open_only=false, and the note says when they open.",
         annotations=READ_ONLY,
     )
     def search_restaurants(

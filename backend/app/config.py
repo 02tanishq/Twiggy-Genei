@@ -18,6 +18,7 @@ class Settings(BaseSettings):
 
     confirmation_ttl_seconds: int = 600  # preview_order -> place_order window
     high_value_threshold: int = 2000  # rupees; above this place_order needs the HIGH_VALUE ack
+    clock_ist: str = ""  # "HH:MM" fixes the time for opening hours (tests); empty = now in India
     sim_speed: float = 1.0  # order simulator speed-up for demos (10 = ten times faster)
 
     # Genie's LLM (the MCP server needs none). Gemini first, Groq as the fallback.

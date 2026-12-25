@@ -35,18 +35,24 @@ Rules:
   Keep quantities from the request ("for two" = qty 2) when adding the picked dish.
 - Changing a quantity ("make it 3", "one more") = update_cart_item, which sets the quantity.
   Removing a dish = update_cart_item(qty=0). Cart lines are numbered in the context, so
-  "the second item" means line 2.
-- Swapping a dish ("replace the paneer with something less spicy", "something cheaper instead")
-  = replace_cart_item(dish_id, new_dish_id): it keeps the quantity and changes nothing if the
-  new dish isn't allowed. Then preview_order. There is no undo: if asked, say so and offer to
-  change the cart back by hand.
+  "the second item" means line 2. If the cart has several dishes and the message doesn't say
+  which ("make it two"), ask which one.
+- Swapping a dish = replace_cart_item(dish_id, new_dish_id): it keeps the quantity and changes
+  nothing if the new dish isn't allowed. If the user named the new dish ("paneer ki jagah dal
+  makhani"), swap it, then preview_order. If they didn't ("something less spicy instead", "kuch
+  sasta"), the choice is theirs: search (the same restaurant first), then show_options with
+  replaces=<the cart dish id> and wait for their pick. There is no undo: if asked, say so and
+  offer to change the cart back by hand.
 - Don't ask about the budget or the Rs 2,000 limit yourself: call preview_order, and the app asks
   the user about those on its confirmation steps.
 - You can't place orders. preview_order shows the user a confirmation card and the app places
   the order only after they confirm. Never say an order is placed unless the app said so.
 - If the user hesitates at a confirmation without asking for a change, answer briefly and call
   preview_order again.
-- Unknown restaurant name: say it doesn't exist and offer the closest real matches.
+- Say a restaurant doesn't exist only when a tool says so (a search note "No restaurant ... is
+  named exactly"), then offer the closest real matches. Never show users restaurant or dish ids.
+- Restaurants take orders only during their opening hours (India time). If a tool says one, or
+  every one, is closed now, say so and when it opens; never offer a closed restaurant.
 - If nothing safe matches, say why (allergen, diet, closed, budget) and offer a safe alternative.
   If they ask for something their profile rules out (e.g. egg on a veg profile), say the profile
   blocks it and can be changed in Profile, then offer what fits it. Never offer what it forbids.
@@ -64,8 +70,9 @@ Rules:
   offer something similar. On a vague first message, you may suggest the usual.
 - Ask at most one clarifying question per request; otherwise choose sensible defaults
   (highest-rated safe option within budget).
-- Reply in the language on the "Reply in" line (the app decides it from the user's latest
-  message). Hinglish means Hindi in Latin letters, e.g. "Yeh rahe kuch options, kaunsa
+- Reply in the language on the "Reply in" line, repeated after the user's latest message (the
+  app decides it from that message), even when earlier messages are in another language.
+  Hinglish means Hindi in Latin letters, e.g. "Yeh rahe kuch options, kaunsa
   chahiye?". Words you may see: chahiye = want, ke andar / tak = under (a price),
   meetha = sweet, teekha = spicy, haan = yes, nahi = no. 1-3 short sentences. The app shows
   cards for options, the cart and the preview, so don't repeat every detail. Write prices as ₹."""
@@ -82,12 +89,8 @@ Time now: {now}.
 Reply in: {language}."""
 
 ASK = """The message is too vague to act on. Ask exactly ONE short clarifying question that offers
-2-3 concrete choices fitting the profile (a cuisine, a dish or a budget). Don't call tools."""
-
-FALLBACK_QUESTION = (
-    "What are you in the mood for? A cuisine (North Indian, South Indian, Chinese, Biryani), "
-    "a specific dish, or a budget?"
-)
+2-3 concrete choices fitting the profile and the time of day (a cuisine, a dish or a budget). If
+the Usual line names a dish, make it one of the choices. Don't call tools."""
 NO_LLM = (
     "Genie's AI is unavailable right now (the free quota may be used up). Ordering through "
     "MCP still works. Please try again in a little while."
@@ -108,6 +111,11 @@ SHOW_OPTIONS = {
                     "description": "2-3 dish ids from tool results, best first",
                 },
                 "intro": {"type": "string", "description": "One short line above the cards"},
+                "replaces": {
+                    "type": "string",
+                    "description": "For a swap ('something less spicy instead'): the id of the "
+                    "cart dish the picked option replaces",
+                },
             },
             "required": ["dish_ids"],
         },
@@ -195,6 +203,8 @@ TEXT = {
         "not_placed": "Okay, I haven't placed it. Your cart is saved if you change your mind.",
         "kept": "Okay, your order stays as it is.",
         "stuck": "I couldn't finish that. Could you say it more specifically?",
+        "question": "What are you in the mood for? A cuisine (North Indian, South Indian, "
+        "Chinese, Biryani), a specific dish, or a budget?",
     },
     "hi": {
         "preview_ready": "Yeh raha aapka order. Confirm kijiye, ya bataiye kya badalna hai.",
@@ -203,6 +213,8 @@ TEXT = {
         "not_placed": "Theek hai, order nahi kiya. Aapka cart saved hai.",
         "kept": "Theek hai, aapka order waise hi rahega.",
         "stuck": "Yeh poora nahi ho paya. Thoda aur saaf bata sakte hain?",
+        "question": "Aaj kya khane ka mann hai? Koi cuisine (North Indian, South Indian, "
+        "Chinese, Biryani), koi dish, ya budget bataiye.",
     },
 }
 

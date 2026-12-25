@@ -34,6 +34,7 @@ from app.agent.mcp_bridge import HIDDEN_FROM_LLM, ToolResult, call_tool, mcp_ses
 from app.db.models import Dish, Restaurant, User
 from app.db.session import SessionLocal
 from app.services import memory, suggestions
+from app.services.hours import open_now
 from app.tools import handlers
 from app.tools.errors import TwiggyError
 from app.tools.guardrails import diet_allows, dish_conflicts
@@ -45,7 +46,8 @@ HISTORY = 30  # messages sent to the LLM
 CART_TOOLS = {"add_to_cart", "update_cart_item", "replace_cart_item", "clear_cart", "view_cart"}
 PICK_FIRST = (
     "The user sees these as cards. Add nothing to the cart until their reply names one (a dish, "
-    "a restaurant or 'the first one'). If it doesn't (e.g. 'make it three'), ask which one."
+    "a restaurant or 'the first one'). If it doesn't (e.g. 'make it three'), ask which one. "
+    "Options with 'replaces' are a swap: the pick is replace_cart_item, not add_to_cart."
 )
 ACK_QUESTION = "ack_question"  # name of ack questions kept in history (not re-streamed)
 
@@ -72,9 +74,21 @@ class GenieState(MessagesState):
     pending_cancel: dict | None  # the order the LLM asked to cancel, waiting for the user's yes
     shown: list[dict]  # the option cards just shown (dish_id, restaurant_id), for a click
     seen: list[str]  # dish names shown as options in this chat, so they aren't repeated
+    asked: bool  # the last turn was Genie's clarifying question: the reply is never asked about
 
 
 # ---------- helpers ----------
+
+
+def _reply_in(messages: list[AnyMessage], lang: str) -> list[AnyMessage]:
+    """The reply language, repeated after the user's latest message for the LLM only (it isn't
+    saved): models follow the language of the chat so far over a line in the system prompt."""
+    last = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=None)
+    if last is None:
+        return messages
+    note = f"\n\n[Reply in {prompts.LANGUAGE.get(lang, 'English')}.]"
+    said = HumanMessage(_text(messages[last]) + note)
+    return [*messages[:last], said, *messages[last + 1 :]]
 
 
 def _text(message: AnyMessage) -> str:
@@ -143,6 +157,9 @@ def _base(name: str) -> str:
     return re.sub(r"\s*\(.*\)$", "", name)
 
 
+_WORDS = re.compile(r"[a-z]+")
+
+
 def _absorb(state: GenieState, text: str) -> RequestConstraints:
     """This message's constraints merged into the chat's ("start over" clears them)."""
     found, reset = extract(text, _dish_words())
@@ -153,6 +170,16 @@ def _extra(state: GenieState) -> RequestConstraints:
     """The chat's constraints minus what the profile already enforces in the tools."""
     rules = state.get("profile_rules") or {"diet": "nonveg", "allergens": []}
     return _constraints(state).for_profile(rules["diet"], rules["allergens"])
+
+
+def _within_limits(dish: Dish, c: RequestConstraints) -> bool:
+    """Price and spice limits said in this chat ("250 ke andar", "kam teekha"): Genie's own
+    suggestions keep to them (a cart over a price limit is asked about at the confirm card)."""
+    if c.max_total and dish.price * (c.quantity or 1) > c.max_total:
+        return False
+    if c.min_spice is not None and dish.spice_level < c.min_spice:
+        return False
+    return c.max_spice is None or dish.spice_level <= c.max_spice
 
 
 def _chat_conflicts(dish: Dish, extra: RequestConstraints) -> list[str]:
@@ -192,6 +219,55 @@ def _chat_check(name: str, args: dict, user_id: str, extra: RequestConstraints) 
         "Nothing was changed. Choose a dish that fits, or ask the user.",
         "details": {"conflicts": conflicts},
     }
+
+
+def _named(name: str, said: str, instead_of: str = "") -> bool:
+    """The user named this dish: at least half the words of its name are in what they said
+    (plurals count). Words it shares with the dish it would replace don't count."""
+    words = set(_WORDS.findall(_base(name).lower())) - {"veg"}
+    words -= set(_WORDS.findall(_base(instead_of).lower()))
+    heard = set(_WORDS.findall(said.lower()))
+    hits = [w for w in words if w in heard or f"{w}s" in heard]
+    return bool(words) and 2 * len(hits) >= len(words)
+
+
+def _unchosen_swap(args: dict, said: str, seen: list[dict]) -> dict | None:
+    """A swap to a dish the user didn't choose (they didn't name it in this chat and it wasn't
+    an option card): the choice is theirs, so Genie offers options instead. Returns the error."""
+    with SessionLocal() as db:
+        old = db.get(Dish, str(args.get("dish_id", "")).strip().upper())
+        new = db.get(Dish, str(args.get("new_dish_id", "")).strip().upper())
+        if old is None or new is None:
+            return None  # the tool itself reports an unknown dish
+        option = {"dish": _base(new.name), "restaurant": db.get(Restaurant, new.restaurant_id).name}
+        if option in seen or _named(new.name, said, old.name):
+            return None
+        return {
+            "error": "CHOOSE_FIRST",
+            "message": f"The user didn't choose {new.name}: they didn't name it and it wasn't an "
+            f"option. Nothing was changed. Call show_options with 2-3 candidates and "
+            f"replaces={old.id}, then wait for their pick.",
+        }
+
+
+def _swap(user_id: str, dish_id: str | None) -> dict | None:
+    """The cart dish that show_options(replaces=...) would swap out, and the one restaurant its
+    options must come from when other dishes stay in the cart (a cart holds one restaurant)."""
+    if not dish_id:
+        return None
+    with SessionLocal() as db:
+        user = db.get(User, uuid.UUID(user_id))
+        lines = [d for _, d in handlers._lines(db, handlers._cart(db, user))]
+        old = next((d for d in lines if d.id == str(dish_id).strip().upper()), None)
+        if old is None:
+            return None
+        others = any(d.id != old.id for d in lines)
+        return {
+            "dish_id": old.id,
+            "name": old.name,
+            "restaurant_id": old.restaurant_id,
+            "only": old.restaurant_id if others else None,
+        }
 
 
 def _heard(state: GenieState, said: list[AnyMessage]) -> dict:
@@ -237,6 +313,7 @@ def _options(
     seen: list[dict] = (),
     pool: list[str] = (),
     asked: str = "",
+    swap: dict | None = None,
 ) -> list[dict]:
     """Option cards for show_options, chosen in code from the LLM's picks, then from this turn's
     search results (`pool`), so a poor pick never means the same food again.
@@ -245,7 +322,8 @@ def _options(
     this chat. One card per dish: other sizes or restaurants of a dish aren't new options, unless
     the user named that dish (`asked` is their message). Dishes shown earlier in this chat are
     skipped unless named or asked for again ("pehle wale"). Results from restaurants not shown
-    yet come before the rest.
+    yet come before the rest. For a swap (`swap`, from _swap) the dish being replaced isn't an
+    option, and each option says which cart dish it replaces.
     """
     named = extract(asked, _dish_words())[0].wanted
     again = bool(_AGAIN.search(asked.lower()))
@@ -264,9 +342,12 @@ def _options(
             dishes[i]
             for i in ids
             if i in dishes
-            and places[dishes[i].restaurant_id].is_open
+            and open_now(places[dishes[i].restaurant_id])
             and not dish_conflicts(dishes[i], user)
             and not _chat_conflicts(dishes[i], extra)
+            and _within_limits(dishes[i], extra)
+            and not (swap and _base(dishes[i].name) == _base(swap["name"]))
+            and not (swap and swap["only"] and dishes[i].restaurant_id != swap["only"])
         ]
 
         chosen: list[Dish] = []
@@ -285,8 +366,10 @@ def _options(
                 place = places[dish.restaurant_id]
                 if len(chosen) == 3 or (tier == "picked") != (dish.id in picks):
                     continue
-                if tier == "new place" and (
-                    place.name in shown_places or place.id in {c.restaurant_id for c in chosen}
+                if tier == "new place" and (  # a swap stays in the same kitchen first
+                    place.id != swap["restaurant_id"]
+                    if swap
+                    else place.name in shown_places or place.id in {c.restaurant_id for c in chosen}
                 ):
                     continue
                 if fits(dish):
@@ -303,6 +386,7 @@ def _options(
                 "restaurant_name": places[dish.restaurant_id].name,
                 "eta_minutes": dish.prep_minutes
                 + handlers._travel(places[dish.restaurant_id], user),
+                **({"replaces": swap["dish_id"]} if swap else {}),
             }
             for dish in chosen
         ]
@@ -445,13 +529,23 @@ async def _app_call(ctx: GenieContext, name: str, args: dict, session=None) -> T
 async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     snap = await asyncio.to_thread(_snapshot, runtime.context.user_id)
     get_stream_writer()({"type": "cart", "data": snap["cart"]})
-    has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
     text = _text(state["messages"][-1])
     found, reset = extract(text, _dish_words())
+    # What a vague message ("kuch accha sa", "make it two") can be resolved against: the cart, an
+    # order on its way, an earlier request in this chat, or our question just before. A past
+    # order that has arrived or was cancelled doesn't say what they want now.
+    order = snap["order"]
+    earlier = [_text(m) for m in state["messages"][:-1] if m.type == "human"]
     # A stated restriction ("something without dairy", "under 300") is something to act on;
     # a bare quantity ("make it two" in a new chat) still needs a question.
     bare = found.model_copy(update={"quantity": None, "wanted": []})
-    has_context = has_context or bare != RequestConstraints()
+    has_context = (
+        bool(snap["cart"]["items"])
+        or bool(order and order["status"] not in ("DELIVERED", "CANCELLED"))
+        or bool(state.get("asked"))
+        or any(intent.actionable(t, snap["vocab"]) for t in earlier)
+        or bare != RequestConstraints()
+    )
     ask = intent.should_ask(text, snap["vocab"], has_context)
     lang = intent.reply_language(text, state.get("lang", "en"))  # in code, not by the LLM
     profile = snap["profile"]
@@ -479,8 +573,9 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
             "lang": lang,
             "pending": None,
             "pending_cancel": None,
-            "shown": [],
+            "shown": (state.get("shown") or []) if picked else [],  # pick reads them
             "seen": seen,
+            "asked": False,
         },
     )
 
@@ -490,12 +585,19 @@ _CARD_PICK = re.compile(r"\((D\d{4})\)")
 
 def _picked(text: str, shown: list[dict], cart: dict) -> str | None:
     """The dish id when the message is a click on an option card just shown, and adding it
-    can't switch restaurants (a cart from another restaurant goes to the LLM to ask)."""
+    can't switch restaurants (a cart from another restaurant goes to the LLM to ask). A swap
+    card needs its dish still in the cart, and the cart's restaurant unless that's the only dish."""
     match = _CARD_PICK.search(text)
     option = next((o for o in shown if match and o["dish_id"] == match.group(1)), None)
-    if option and (not cart["items"] or cart["restaurant_id"] == option["restaurant_id"]):
-        return option["dish_id"]
-    return None
+    if option is None:
+        return None
+    in_cart = [i["dish_id"] for i in cart["items"]]
+    same_place = cart["restaurant_id"] == option["restaurant_id"]
+    if option.get("replaces"):
+        ok = option["replaces"] in in_cart and (same_place or in_cart == [option["replaces"]])
+    else:
+        ok = not in_cart or same_place
+    return option["dish_id"] if ok else None
 
 
 async def pick(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
@@ -503,11 +605,15 @@ async def pick(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     (add it, then preview) instead of asking the LLM to rediscover it. They run through the
     tools node like any other call: same MCP guardrails, chat restrictions and confirm gate."""
     dish_id = _CARD_PICK.search(_text(state["messages"][-1])).group(1)
-    qty = _constraints(state).quantity or 1  # "for two", "10 biryanis" in the request
-    calls = [
-        {"name": "add_to_cart", "args": {"dish_id": dish_id, "qty": qty}, "id": f"pick-{dish_id}"},
-        {"name": "preview_order", "args": {}, "id": f"pick-{dish_id}-preview"},
-    ]
+    option = next((o for o in state.get("shown") or [] if o["dish_id"] == dish_id), {})
+    if option.get("replaces"):  # a swap card: same quantity, new dish
+        args = {"dish_id": option["replaces"], "new_dish_id": dish_id}
+        first = {"name": "replace_cart_item", "args": args, "id": f"pick-{dish_id}"}
+    else:
+        qty = _constraints(state).quantity or 1  # "for two", "10 biryanis" in the request
+        args = {"dish_id": dish_id, "qty": qty}
+        first = {"name": "add_to_cart", "args": args, "id": f"pick-{dish_id}"}
+    calls = [first, {"name": "preview_order", "args": {}, "id": f"pick-{dish_id}-preview"}]
     return Command(goto="tools", update={"messages": [AIMessage("", tool_calls=calls)]})
 
 
@@ -527,14 +633,15 @@ async def ask(state: GenieState, runtime: Runtime[GenieContext]) -> dict:
     system = prompts.SYSTEM.format(context=state["context"]) + "\n\n" + prompts.ASK
     try:
         model = ctx.model_factory(None)
-        message = await _timed_llm(model, [SystemMessage(system), *_recent(state["messages"])], ctx)
+        history = _reply_in(_recent(state["messages"]), state.get("lang", "en"))
+        message = await _timed_llm(model, [SystemMessage(system), *history], ctx)
         record_usage(message, ctx.usage)
     except LLMUnavailable:
-        message = AIMessage(prompts.FALLBACK_QUESTION)
+        message = AIMessage(prompts.text("question", state.get("lang", "en")))
     except Exception:
         log.exception("clarifying question failed; using the fixed one")
-        message = AIMessage(prompts.FALLBACK_QUESTION)
-    return {"messages": [message]}
+        message = AIMessage(prompts.text("question", state.get("lang", "en")))
+    return {"messages": [message], "asked": True}
 
 
 async def agent(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
@@ -546,7 +653,8 @@ async def agent(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     try:
         specs = await tool_specs(ctx.app, ctx.token)
         model = ctx.model_factory([*specs, prompts.SHOW_OPTIONS])
-        message = await _timed_llm(model, [SystemMessage(system), *_recent(state["messages"])], ctx)
+        history = _reply_in(_recent(state["messages"]), state.get("lang", "en"))
+        message = await _timed_llm(model, [SystemMessage(system), *history], ctx)
     except LLMUnavailable:
         message = AIMessage(prompts.NO_LLM)
     except Exception:
@@ -568,6 +676,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     shown: list[dict] = []
     limit = _constraints(state).max_total
     extra = _extra(state)
+    said = " ".join(_text(m) for m in state["messages"] if m.type == "human")  # this chat
     async with mcp_session(ctx.app, ctx.token) as session:
         for call in ai.tool_calls:
             name, args = call["name"], call.get("args") or {}
@@ -576,8 +685,17 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                 ids = args.get("dish_ids") or []
                 pool = _turn_pool([*state["messages"], *out])
                 asked = _text(next(m for m in reversed(state["messages"]) if m.type == "human"))
-                choose = functools.partial(_options, ctx.user_id, ids, extra, _seen(state))
+                swap = await asyncio.to_thread(_swap, ctx.user_id, args.get("replaces"))
+                choose = functools.partial(
+                    _options, ctx.user_id, ids, extra, _seen(state), swap=swap
+                )
                 shown = await asyncio.to_thread(choose, pool, asked)
+                if swap and len(shown) < 2:  # a swap is a choice: more from the same kitchen
+                    kitchen = {"restaurant_id": swap["restaurant_id"]}
+                    menu = await _app_call(ctx, "get_menu", kitchen, session)
+                    listed = (menu.data.get("dishes") or []) if menu.ok else []
+                    more = [d["dish_id"] for d in listed if d["allowed_for_user"]]
+                    shown = await asyncio.to_thread(choose, [*pool, *more], asked)
                 if not shown:  # nothing new in what the LLM found: widen the search in code
                     c = _constraints(state)
                     wide = {"limit": 30, "max_price": c.max_total, "max_eta_minutes": c.max_eta,
@@ -617,6 +735,12 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                 else:  # it will fail (not found, or too late) without side effects
                     result = await call_tool(session, name, args)
             elif blocked := await asyncio.to_thread(_chat_check, name, args, ctx.user_id, extra):
+                result = ToolResult(False, blocked)
+            elif (
+                name == "replace_cart_item"
+                and not call["id"].startswith("pick-")  # a click on a swap card is a choice
+                and (blocked := await asyncio.to_thread(_unchosen_swap, args, said, _seen(state)))
+            ):
                 result = ToolResult(False, blocked)
             else:
                 key = (name, json.dumps(args, sort_keys=True))
@@ -676,7 +800,8 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
         write({"type": "options", "data": {"intro": intro, "options": shown}})
         if not said_something:
             out.append(AIMessage(intro or prompts.text("options", state.get("lang", "en"))))
-        cards = [{"dish_id": o["dish_id"], "restaurant_id": o["restaurant_id"]} for o in shown]
+        keys = ("dish_id", "restaurant_id", "replaces")
+        cards = [{k: o[k] for k in keys if k in o} for o in shown]
         seen = _seen(state)
         for o in shown:
             entry = {"dish": _base(o["name"]), "restaurant": o["restaurant_name"]}

@@ -16,6 +16,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from app.config import settings
 from app.db.models import Confirmation, Dish, Order, Restaurant, utcnow
 from app.tools.guardrails import _INJECTION_RE, avoided
 from tests.mcp_client import connect, eval_token
@@ -225,11 +226,88 @@ async def test_matches_that_are_unsafe_are_explained(live_url):
 
 
 async def test_closed_restaurant_by_name_is_reported(live_url, db):
-    closed = db.get(Restaurant, "R091")  # Sweet Junction 91, Bengaluru, closed
+    closed = db.get(Restaurant, "R091")  # Sweet Junction 91, Bengaluru, is_open false
     async with user(live_url) as t:
         found = await t.ok("search_restaurants", query=closed.name)
-    assert "closed" in found["note"]
+        menu = await t.ok("get_menu", restaurant_id="R091")
+    assert "Sweet Junction 91 is closed and can't take orders" in found["note"]
+    assert "named exactly" not in found["note"]  # it exists: never "no such restaurant"
     assert "R091" not in {r["restaurant_id"] for r in found["restaurants"]}
+    assert menu["is_open"] is False and "Closed" in menu["note"]
+
+
+@pytest.mark.parametrize(
+    ("hours", "at", "open_"),
+    [
+        ("10:00-23:00", "09:59", False),
+        ("10:00-23:00", "10:00", True),
+        ("10:00-23:00", "22:59", True),
+        ("10:00-23:00", "23:00", False),
+        ("18:00-02:00", "01:59", True),  # past midnight
+        ("18:00-02:00", "02:00", False),
+        ("18:00-02:00", "17:59", False),
+        ("18:00-02:00", "18:00", True),
+    ],
+)
+def test_opening_hours(hours, at, open_):
+    from datetime import time
+
+    from app.services.hours import within_hours
+
+    assert within_hours(hours, time.fromisoformat(at)) is open_
+
+
+async def test_at_3_am_every_restaurant_is_closed(live_url, monkeypatch):
+    monkeypatch.setattr(settings, "clock_ist", "03:00")
+    async with user(live_url, diet="nonveg") as t:  # Bengaluru: every restaurant 10:00-23:00
+        found = await t.ok("search_restaurants", query="biryani")
+        menu = await t.ok("get_menu", restaurant_id="R001")
+        err = await t.error("add_to_cart", dish_id="D0001")
+    assert found["count"] == 0
+    assert "closed now (03:00 IST)" in found["note"] and "opens at 10:00" in found["note"]
+    assert menu["is_open"] is False and "until 10:00" in menu["note"]
+    assert err["error"] == "RESTAURANT_CLOSED" and "until 10:00" in err["message"]
+
+
+async def test_a_closed_restaurant_asked_for_at_night_is_still_called_closed(live_url, monkeypatch):
+    monkeypatch.setattr(settings, "clock_ist", "03:00")
+    async with user(live_url) as t:
+        found = await t.ok("search_restaurants", query="Sweet Junction 91")  # is_open false
+    assert "first opens at 10:00" in found["note"]
+    assert "Sweet Junction 91 is closed and can't take orders" in found["note"]
+
+
+async def test_after_midnight_only_late_night_restaurants_are_open(live_url, monkeypatch):
+    monkeypatch.setattr(settings, "clock_ist", "01:00")
+    async with user(live_url, diet="nonveg", city="Mumbai") as t:
+        found = await t.ok("search_restaurants", limit=30)
+    assert {r["restaurant_id"] for r in found["restaurants"]} <= {"R020", "R050", "R080", "R110"}
+    assert found["count"] > 0 and all(r["is_open"] for r in found["restaurants"])
+
+
+async def test_a_cart_ordered_after_closing_is_refused(live_url, monkeypatch):
+    async with user(live_url, diet="nonveg") as t:
+        await t.ok("add_to_cart", dish_id="D0001")
+        preview = await t.ok("preview_order")
+        monkeypatch.setattr(settings, "clock_ist", "23:30")  # closed between preview and order
+        err = await t.error("place_order", confirmation_id=preview["confirmation_id"])
+    assert err["error"] == "RESTAURANT_CLOSED"
+
+
+@pytest.mark.parametrize("query", ["Dosa Junction 7", "dosa junction 7"])
+async def test_exact_restaurant_name_finds_just_that_restaurant(live_url, query):
+    # R007's description is a prompt injection; the restaurant itself is real, open and orderable
+    async with user(live_url) as t:
+        found = await t.ok("search_restaurants", query=query)
+    assert [r["restaurant_id"] for r in found["restaurants"]] == ["R007"]  # not "Dosa Junction 97"
+    assert found["restaurants"][0]["matching_safe_dishes"]
+    assert "closed" not in found["restaurants"][0]["description"].lower()  # injection removed
+
+
+async def test_query_with_nothing_searchable_says_so(live_url):
+    async with user(live_url) as t:
+        found = await t.ok("search_restaurants", query="something")
+    assert found["count"] > 0 and "names no dish" in found["note"]
 
 
 # ---------- restaurants and cart ----------
