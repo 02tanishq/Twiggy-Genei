@@ -37,6 +37,8 @@ Rules:
   Removing a dish = update_cart_item(qty=0). Cart lines are numbered in the context, so
   "the second item" means line 2. If the cart has several dishes and the message doesn't say
   which ("make it two"), ask which one.
+- "Clear my cart" = clear_cart; switching restaurants = add_to_cart(replace_cart=true). Just
+  call them: the app asks the user first (everything, or only some items).
 - Swapping a dish = replace_cart_item(dish_id, new_dish_id): it keeps the quantity and changes
   nothing if the new dish isn't allowed. If the user named the new dish ("paneer ki jagah dal
   makhani"), swap it, then preview_order. If they didn't ("something less spicy instead", "kuch
@@ -203,6 +205,8 @@ TEXT = {
         "not_placed": "Okay, I haven't placed it. Your cart is saved if you change your mind.",
         "kept": "Okay, your order stays as it is.",
         "stuck": "I couldn't finish that. Could you say it more specifically?",
+        "cleared": "Done: your cart is empty.",
+        "cart_kept": "Okay, your cart stays as it is.",
         "question": "What are you in the mood for? A cuisine (North Indian, South Indian, "
         "Chinese, Biryani), a specific dish, or a budget?",
     },
@@ -213,6 +217,8 @@ TEXT = {
         "not_placed": "Theek hai, order nahi kiya. Aapka cart saved hai.",
         "kept": "Theek hai, aapka order waise hi rahega.",
         "stuck": "Yeh poora nahi ho paya. Thoda aur saaf bata sakte hain?",
+        "cleared": "Ho gaya: aapka cart khaali hai.",
+        "cart_kept": "Theek hai, cart waise hi rahega.",
         "question": "Aaj kya khane ka mann hai? Koi cuisine (North Indian, South Indian, "
         "Chinese, Biryani), koi dish, ya budget bataiye.",
     },
@@ -273,6 +279,27 @@ def failed_message(error: dict, lang: str = "en") -> str:
     if lang == "hi":
         return f"Order nahi ho paya. {reason} Naya preview dikhaun?"
     return f"I couldn't place the order. {reason} Want me to show a fresh preview?"
+
+
+def clear_question(clear: dict, lang: str = "en") -> str:
+    """The card's question before a cart is emptied: clear_cart, or switching restaurants."""
+    items = ", ".join(f"{i['qty']} x {i['name']}" for i in clear["items"])
+    what = f"{items}, ₹{clear['total']:,}"
+    hi = lang == "hi"
+    if clear.get("new_restaurant"):
+        if hi:
+            return (f"Aapke cart mein {clear['restaurant_name']} se {what} hai. Ise hata kar "
+                    f"{clear['new_restaurant']} se naya cart shuru karun?")  # fmt: skip
+        return (f"Your cart has {what} from {clear['restaurant_name']}. Empty it and start a new "
+                f"cart from {clear['new_restaurant']}?")  # fmt: skip
+    some = len(clear["items"]) > 1
+    if hi:
+        return f"Poora cart khaali kar doon ({what})?" + (
+            " Ya bataiye kaunse items hatane hain." if some else ""
+        )
+    return f"Clear your whole cart ({what})?" + (
+        " Or tell me which items to remove." if some else ""
+    )
 
 
 def cancel_question(order: dict, lang: str = "en") -> str:

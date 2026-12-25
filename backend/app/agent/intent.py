@@ -135,6 +135,11 @@ def classify_reply(text: str, strict: bool = False) -> str:
 
 
 KEEP = {"no", "nope", "nah", "dont", "keep", "not", "nahi", "nahin", "mat", "stop", "wait"}
+# Words that mean "yes, empty it" at "Clear your whole cart?" ("haan sab hata do", "clear all").
+CLEAR = {
+    "clear", "empty", "all", "everything", "whole", "sab", "sabhi", "saara", "sara", "poora",
+    "pura", "khali", "khaali", "hata", "hatao", "remove", "delete", "cart", "de", "dedo", "doon",
+}  # fmt: skip
 
 
 def classify_cancel_reply(text: str) -> str:
@@ -146,6 +151,20 @@ def classify_cancel_reply(text: str) -> str:
         return "no" if all(w in KEEP | FILLER | {"order", "keep"} for w in words) else "other"
     yes = YES | OK_WORDS | {"cancel", "cancelled"}
     if words and all(w in yes | FILLER for w in words):
+        return "yes"
+    return "other"
+
+
+def classify_clear_reply(text: str) -> str:
+    """Reply to "Clear your whole cart?": 'yes', 'no' (keep it), or 'other' ("only the dal",
+    which goes back to Genie to remove just that)."""
+    if _NOT_CONSENT.search(text):
+        return "other"
+    words = _words(text)
+    keep = KEEP | {"rehne", "rakho"}  # "rehne do", "cart rakho"
+    if set(words) & keep:
+        return "no" if all(w in keep | FILLER | {"cart"} for w in words) else "other"
+    if words and all(w in YES | OK_WORDS | CLEAR | FILLER for w in words):
         return "yes"
     return "other"
 

@@ -66,6 +66,8 @@ class ChatRequest(BaseModel):
 
 def _card_id(pending: dict) -> str | None:
     """The id a confirmation card's buttons are bound to."""
+    if pending.get("card_id"):  # the "clear your cart?" card
+        return pending["card_id"]
     if pending.get("kind") == "cancel_order":
         return pending["order"]["order_id"]
     return pending.get("confirmation_id") or (pending.get("preview") or {}).get("confirmation_id")

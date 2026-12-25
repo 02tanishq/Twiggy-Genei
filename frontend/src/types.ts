@@ -51,6 +51,7 @@ export type Pending =
       question: string
       order: { order_id: string; restaurant_name: string; items: LineItem[]; total: number }
     }
+  | { kind: 'clear_cart'; question: string; card_id: string }
 
 export type DishOption = {
   dish_id: string

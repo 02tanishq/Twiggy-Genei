@@ -59,6 +59,7 @@ function examplesNow(moment: Moment | null): string[] {
 function cardId(p?: Pending): string | undefined {
   if (!p) return undefined
   if (p.kind === 'cancel_order') return p.order.order_id
+  if (p.kind === 'clear_cart') return p.card_id
   if (p.kind === 'ack') return p.confirmation_id
   return p.preview.confirmation_id
 }
@@ -346,7 +347,11 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                         send(
                           '',
                           'confirm',
-                          e.pending?.kind === 'cancel_order' ? 'Yes, cancel it' : 'Confirm',
+                          e.pending?.kind === 'cancel_order'
+                            ? 'Yes, cancel it'
+                            : e.pending?.kind === 'clear_cart'
+                              ? 'Clear everything'
+                              : 'Confirm',
                           cardId(e.pending),
                         )
                       }
@@ -354,7 +359,11 @@ export function ChatPage({ me, threadKey }: { me: Profile; threadKey: number }) 
                         send(
                           '',
                           'cancel',
-                          e.pending?.kind === 'cancel_order' ? 'Keep my order' : 'Cancel',
+                          e.pending?.kind === 'cancel_order'
+                            ? 'Keep my order'
+                            : e.pending?.kind === 'clear_cart'
+                              ? 'Keep my cart'
+                              : 'Cancel',
                           cardId(e.pending),
                         )
                       }

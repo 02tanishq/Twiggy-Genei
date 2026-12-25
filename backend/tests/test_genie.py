@@ -1216,3 +1216,88 @@ def test_genie_replies_in_the_language_of_the_latest_message(db):
     assert heard[1].endswith("[Reply in English.]") and heard[2].endswith("[Reply in English.]")
     said = [m["text"] for m in history["messages"] if m["role"] == "user"]
     assert said[1] == "what are the open restaurants you have currently"  # the note isn't saved
+
+
+# ---------- emptying the cart needs the user's yes ----------
+
+
+def _cart(chat: Chat) -> list[str]:
+    cart = chat.client.get("/api/cart", headers=auth(chat.token)).json()
+    return [i["dish_id"] for i in cart["items"]]
+
+
+def _two_in_cart(db):
+    a, b, _ = _swap_dishes(db)  # two different dishes from one kitchen
+    return (
+        a,
+        b,
+        (call("add_to_cart", dish_id=a.id), call("add_to_cart", dish_id=b.id), AIMessage("Added.")),
+    )
+
+
+def test_clearing_the_cart_asks_first_and_a_yes_empties_it(db):
+    a, b, adds = _two_in_cart(db)
+    with genie(*adds, call("clear_cart")) as (chat, _):
+        chat.say(f"add {a.name} and {b.name}")
+        (card,) = kinds(chat.say("please clear my cart"), "confirm")
+        assert card["kind"] == "clear_cart"
+        assert a.name in card["question"] and b.name in card["question"]
+        assert "which items to remove" in card["question"]  # everything, or only some
+        assert _cart(chat) == [a.id, b.id]  # nothing removed before the yes
+        events = chat.say(action="confirm")
+        assert _cart(chat) == []
+        assert "cart is empty" in "".join(t["text"] for t in kinds(events, "token"))
+
+
+def test_keep_my_cart_keeps_it(db):
+    a, b, adds = _two_in_cart(db)
+    with genie(*adds, call("clear_cart")) as (chat, _):
+        chat.say(f"add {a.name} and {b.name}")
+        chat.say("please clear my cart")
+        chat.say("no, keep my cart")
+        assert _cart(chat) == [a.id, b.id]
+
+
+def test_only_some_items_at_the_card_removes_just_those(db):
+    a, b, adds = _two_in_cart(db)
+    steps = (*adds, call("clear_cart"), call("update_cart_item", dish_id=b.id, qty=0),
+             AIMessage("Removed it."))  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say(f"add {a.name} and {b.name}")
+        chat.say("please clear my cart")
+        chat.say(f"only remove the {b.name}")  # not a yes: back to Genie
+        assert _cart(chat) == [a.id]
+
+
+def test_switching_restaurants_asks_before_emptying_the_cart(db):
+    a, _, _ = _swap_dishes(db)
+    other = _open_veg(db, lambda d: d.restaurant_id != a.restaurant_id)
+    place = db.get(Restaurant, other.restaurant_id).name
+    steps = (call("add_to_cart", dish_id=a.id), AIMessage("Added."),
+             call("add_to_cart", dish_id=other.id, replace_cart=True))  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say(f"add {a.name}")
+        (card,) = kinds(chat.say(f"order {other.name} from {place} instead"), "confirm")
+        assert card["kind"] == "clear_cart" and place in card["question"]
+        assert _cart(chat) == [a.id]
+        events = chat.say(action="confirm")  # yes: the new cart, then the usual order card
+        assert _cart(chat) == [other.id]
+        assert [c["kind"] for c in kinds(events, "confirm")] == ["confirm"]
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("haan sab hata do", "yes"),
+        ("clear everything", "yes"),
+        ("yes", "yes"),
+        ("rehne do", "no"),
+        ("no, keep my cart", "no"),
+        ("sirf dal makhani hatao", "other"),
+        ("remove 2", "other"),
+    ],
+)
+def test_classify_clear_reply(text, kind):
+    from app.agent.intent import classify_clear_reply
+
+    assert classify_clear_reply(text) == kind

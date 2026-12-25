@@ -144,6 +144,23 @@ export function ConfirmCard({
       </Card>
     )
   }
+  if (pending.kind === 'clear_cart') {
+    return (
+      <Card size="sm" className="border-destructive/40">
+        <CardContent className="text-sm font-medium">{pending.question}</CardContent>
+        {active && (
+          <CardFooter className="gap-2">
+            <Button size="sm" variant="destructive" onClick={onConfirm}>
+              Clear everything
+            </Button>
+            <Button size="sm" variant="outline" onClick={onCancel}>
+              Keep my cart
+            </Button>
+          </CardFooter>
+        )}
+      </Card>
+    )
+  }
   if (pending.kind === 'ack') {
     return (
       <Card size="sm" className="border-amber-300 bg-amber-50/60">

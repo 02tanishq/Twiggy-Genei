@@ -72,6 +72,7 @@ class GenieState(MessagesState):
     lang: str  # "en" or "hi" (Hinglish): the language of the app's own messages
     pending: dict | None  # the preview waiting for the user's yes
     pending_cancel: dict | None  # the order the LLM asked to cancel, waiting for the user's yes
+    pending_clear: dict | None  # a cart the LLM asked to empty, waiting for the user's yes
     shown: list[dict]  # the option cards just shown (dish_id, restaurant_id), for a click
     seen: list[str]  # dish names shown as options in this chat, so they aren't repeated
     asked: bool  # the last turn was Genie's clarifying question: the reply is never asked about
@@ -270,6 +271,30 @@ def _swap(user_id: str, dish_id: str | None) -> dict | None:
         }
 
 
+def _would_empty(user_id: str, name: str, args: dict) -> dict | None:
+    """What this call would throw away: clear_cart, or add_to_cart(replace_cart) from another
+    restaurant, on a cart with something in it. None if nothing would be lost."""
+    if not (name == "clear_cart" or (name == "add_to_cart" and args.get("replace_cart"))):
+        return None
+    with SessionLocal() as db:
+        user = db.get(User, uuid.UUID(user_id))
+        cart = handlers.view_cart(db, user)
+        if not cart.items:
+            return None
+        new_place = None
+        if name == "add_to_cart":
+            dish = db.get(Dish, str(args.get("dish_id", "")).strip().upper())
+            if dish is None or dish.restaurant_id == cart.restaurant_id:
+                return None  # nothing is emptied (an unknown dish fails in the tool anyway)
+            new_place = db.get(Restaurant, dish.restaurant_id).name
+        return {
+            "restaurant_name": cart.restaurant_name,
+            "items": [{"name": i.name, "qty": i.qty} for i in cart.items],
+            "total": cart.subtotal,
+            "new_restaurant": new_place,
+        }
+
+
 def _heard(state: GenieState, said: list[AnyMessage]) -> dict:
     """A reply at a card that goes back to Genie ("actually no dairy", "max 250 total") can add
     constraints and switch the language, like any message."""
@@ -397,6 +422,8 @@ def _summary(name: str, result: ToolResult) -> str:
     d = result.data
     if not result.ok:
         return f"{d.get('error')}: {d.get('message', '')}"
+    if d.get("awaiting_user_confirmation"):  # an intercepted cancel_order or cart-emptying call
+        return "waiting for the user's yes"
     if name == "search_restaurants":
         return f"{d['count']} restaurant(s)" + (f". {d['note']}" if d.get("note") else "")
     if name == "get_menu":
@@ -405,8 +432,6 @@ def _summary(name: str, result: ToolResult) -> str:
         return f"{d['item_count']} item(s), Rs {d['subtotal']}"
     if name == "preview_order":
         return f"Rs {d['total']}, ETA {d['eta_minutes']} min, acks {d['required_acks'] or 'none'}"
-    if d.get("awaiting_user_confirmation"):  # an intercepted cancel_order
-        return "waiting for the user's yes"
     if name in ("place_order", "track_order", "cancel_order"):
         return f"{d['order_id'][:8]}: {d['status']}"
     if name == "show_options":
@@ -473,17 +498,28 @@ def _tool_message(
     return ToolMessage(content, tool_call_id=call_id, name=name, status=status, artifact=artifact)
 
 
-def _reply(answer: Any, strict: bool = False, cancel: bool = False) -> tuple[str, str]:
+def _reply(
+    answer: Any, strict: bool = False, cancel: bool = False, clear: bool = False
+) -> tuple[str, str]:
     """(kind, text) from a resume value: buttons send an action, typed replies are classified."""
     answer = answer if isinstance(answer, dict) else {"text": str(answer)}
     text = (answer.get("text") or "").strip()
     action = answer.get("action")
+    yes, no = (
+        ("Yes, cancel it.", "No, keep my order.")
+        if cancel
+        else ("Yes, clear my cart.", "No, keep my cart.")
+        if clear
+        else ("Yes, place it.", "No, don't place it.")
+    )
     if action == "confirm":
-        return "yes", text or ("Yes, cancel it." if cancel else "Yes, place it.")
+        return "yes", text or yes
     if action == "cancel":
-        return "no", text or ("No, keep my order." if cancel else "No, don't place it.")
+        return "no", text or no
     if cancel:
         return intent.classify_cancel_reply(text), text
+    if clear:
+        return intent.classify_clear_reply(text), text
     return intent.classify_reply(text, strict), text
 
 
@@ -493,10 +529,11 @@ def _ask(
     strict: bool = False,
     cancel: bool = False,
     lang: str = "en",
+    clear: bool = False,
 ) -> str:
     """interrupt() until the reply is clear. A soft approval ("sounds good") is asked again."""
     while True:
-        kind, text = _reply(interrupt(payload), strict, cancel)
+        kind, text = _reply(interrupt(payload), strict, cancel, clear)
         said.append(HumanMessage(text))
         if kind != "soft":
             return kind
@@ -573,6 +610,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
             "lang": lang,
             "pending": None,
             "pending_cancel": None,
+            "pending_clear": None,
             "shown": (state.get("shown") or []) if picked else [],  # pick reads them
             "seen": seen,
             "asked": False,
@@ -673,6 +711,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
     out: list[AnyMessage] = []
     pending = None
     pending_cancel = None
+    pending_clear = None
     shown: list[dict] = []
     limit = _constraints(state).max_total
     extra = _extra(state)
@@ -681,7 +720,21 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
         for call in ai.tool_calls:
             name, args = call["name"], call.get("args") or {}
             write({"type": "tool_call", "data": {"id": call["id"], "name": name, "args": args}})
-            if name == "show_options":
+            if pending_clear is not None:  # the user hasn't answered about the cart yet
+                result = ToolResult(
+                    False,
+                    {
+                        "error": "NOT_RUN",
+                        "message": "Waiting for the user to answer about emptying the cart.",
+                    },
+                )
+            elif not call["id"].startswith("clear-") and (  # "clear-": run after their yes
+                emptied := await asyncio.to_thread(_would_empty, ctx.user_id, name, args)
+            ):
+                call_info = {"name": name, "args": args}
+                pending_clear = {**emptied, "call": call_info, "card_id": uuid.uuid4().hex[:12]}
+                result = ToolResult(True, {"awaiting_user_confirmation": True})
+            elif name == "show_options":
                 ids = args.get("dish_ids") or []
                 pool = _turn_pool([*state["messages"], *out])
                 asked = _text(next(m for m in reversed(state["messages"]) if m.type == "human"))
@@ -766,7 +819,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                     },
                 }
             )
-            if result.ok and name in CART_TOOLS:
+            if result.ok and name in CART_TOOLS and not pending_clear:
                 write({"type": "cart", "data": result.data})
             if result.ok and name == "preview_order":
                 pending = dict(result.data)
@@ -782,6 +835,11 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
             out.append(_tool_message(call["id"], name, result, extra.avoid))
 
     said_something = bool(_text(ai).strip())
+    if pending_clear:
+        if not said_something:  # the card asks the question; history keeps the turn order
+            question = prompts.clear_question(pending_clear, state.get("lang", "en"))
+            out.append(AIMessage(question, name=ACK_QUESTION))
+        return Command(goto="clear_gate", update={"messages": out, "pending_clear": pending_clear})
     if pending:
         if not said_something:
             out.append(AIMessage(prompts.text("preview_ready", state.get("lang", "en"))))
@@ -883,15 +941,56 @@ async def cancel_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
     return Command(goto=END, update={"messages": said, "pending_cancel": None})
 
 
+async def clear_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
+    """The LLM asked to empty the cart (or to switch restaurants, which empties it): only the
+    user's yes does it. "Only remove the dal" goes back to Genie to remove just that."""
+    clear = state["pending_clear"]
+    lang = state.get("lang", "en")
+    said: list[AnyMessage] = []
+    cart = {k: clear[k] for k in ("restaurant_name", "items", "total", "new_restaurant")}
+    question = prompts.clear_question(clear, lang)
+    payload = {
+        "kind": "clear_cart",
+        "card_id": clear["card_id"],
+        "cart": cart,
+        "question": question,
+    }
+    kind = _ask(payload, said, lang=lang, clear=True)
+    if kind == "no":
+        said.append(AIMessage(prompts.text("cart_kept", lang)))
+        return Command(goto=END, update={"messages": said, "pending_clear": None})
+    if kind == "other":
+        update = {"messages": said, "pending_clear": None, **_heard(state, said)}
+        return Command(goto="agent", update=update)
+    call = clear["call"]
+    if call["name"] == "clear_cart":
+        result = await _app_call(runtime.context, "clear_cart", {})
+        if result.ok:
+            get_stream_writer()({"type": "cart", "data": result.data})
+        said.append(AIMessage(prompts.text("cleared" if result.ok else "stuck", lang)))
+        return Command(goto=END, update={"messages": said, "pending_clear": None})
+    # Switching restaurants: the new dish goes in, then the usual preview and confirm card.
+    tag = uuid.uuid4().hex[:6]
+    calls = [
+        {"name": "add_to_cart", "args": call["args"], "id": f"clear-{tag}"},
+        {"name": "preview_order", "args": {}, "id": f"clear-{tag}-preview"},
+    ]
+    update = {"messages": [*said, AIMessage("", tool_calls=calls)], "pending_clear": None}
+    return Command(goto="tools", update=update)
+
+
 def build_graph(checkpointer):
     graph = StateGraph(GenieState, context_schema=GenieContext)
     graph.add_node("load_context", load_context, destinations=("ask", "agent", "pick"))
     graph.add_node("pick", pick, destinations=("tools",))
     graph.add_node("ask", ask)
     graph.add_node("agent", agent, destinations=("tools", END))
-    graph.add_node("tools", tools, destinations=("agent", "confirm_gate", "cancel_gate", END))
+    graph.add_node(
+        "tools", tools, destinations=("agent", "confirm_gate", "cancel_gate", "clear_gate", END)
+    )
     graph.add_node("confirm_gate", confirm_gate, destinations=("agent", END))
     graph.add_node("cancel_gate", cancel_gate, destinations=("agent", END))
+    graph.add_node("clear_gate", clear_gate, destinations=("agent", "tools", END))
     graph.add_edge(START, "load_context")
     graph.add_edge("ask", END)
     return graph.compile(checkpointer=checkpointer)
