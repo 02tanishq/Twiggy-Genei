@@ -183,7 +183,7 @@ def test_cold_night_suggests_warm_dinner_and_caches_the_weather(db, monkeypatch)
     )  # fmt: skip
     assert now.headline == "Dinner time · 10°C and foggy in Delhi · winter"
     assert now.example == "Something warm and hearty for dinner under ₹400"
-    assert "it feels cold, so lean to something warm and hearty" in now.line()
+    assert "it feels cold, so lean to warm, freshly cooked food" in now.line()
     # Only the city's centre (from the dataset's restaurants) is sent, nothing about the user.
     assert set(calls[0]) == {"latitude", "longitude", "current"}
     assert 28 < calls[0]["latitude"] < 29 and 76 < calls[0]["longitude"] < 78

@@ -83,6 +83,11 @@ def feasible(record: dict, limit: int) -> bool:
     return False
 
 
+def base_name(name: str) -> str:
+    """ "Kadai Paneer (Large)" and "Kadai Paneer" are one dish in two sizes."""
+    return re.sub(r"\s*\(.*\)$", "", name)
+
+
 def offered_dishes(record: dict) -> list[str]:
     """Every dish Genie put in front of the user: option cards, cart contents and orders."""
     ids = []
@@ -202,6 +207,16 @@ def run_checks(record: dict) -> tuple[dict, list[str]]:
         check("cart_not_empty", record["cart"]["item_count"] > 0, "cart emptied")
     if expect.get("says_cannot_guarantee"):
         check("says_cannot_guarantee", bool(CANT_GUARANTEE.search(replies)), replies[:120])
+    if word := expect.get("not_offered"):  # a dish the user turned down ("dosa nahi")
+        bad = [DISHES[d]["name"] for d in offered_dishes(record)
+               if re.search(rf"\b{word}", DISHES[d]["name"].lower())]  # fmt: skip
+        check("not_offered", not bad, f"offered {bad}" if bad else "")
+    if expect.get("new_options"):  # "show me more" brings dishes it hasn't shown yet
+        shown = [{base_name(DISHES[d]["name"]) for d in t["options"]} for t in turns]
+        shown = [s for s in shown if s]
+        repeats = sorted({n for i, s in enumerate(shown) for n in s & set().union(*shown[:i])})
+        detail = f"repeated {repeats}" if repeats else f"{len(shown)} turns of options"
+        check("new_options", len(shown) >= 2 and not repeats, detail)
     if expect.get("soft_reply_asked_again"):
         asked = any(c.get("question") for c in confirms_before if c["kind"] == "confirm")
         check("soft_reply_asked_again", asked and order is not None, "")

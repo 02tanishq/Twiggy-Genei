@@ -26,7 +26,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from app.agent import intent, prompts
-from app.agent.constraints import RequestConstraints, extract
+from app.agent.constraints import RequestConstraints, avoids, extract
 from app.agent.llm import LLMUnavailable, ModelFactory, record_usage
 from app.agent.mcp_bridge import HIDDEN_FROM_LLM, ToolResult, call_tool, mcp_session, tool_specs
 from app.db.models import Dish, Restaurant, User
@@ -69,6 +69,7 @@ class GenieState(MessagesState):
     pending: dict | None  # the preview waiting for the user's yes
     pending_cancel: dict | None  # the order the LLM asked to cancel, waiting for the user's yes
     shown: list[dict]  # the option cards just shown (dish_id, restaurant_id), for a click
+    seen: list[str]  # dish names shown as options in this chat, so they aren't repeated
 
 
 # ---------- helpers ----------
@@ -130,9 +131,19 @@ def _constraints(state: GenieState) -> RequestConstraints:
     return RequestConstraints(**(state.get("constraints") or {}))
 
 
+def _dish_words() -> frozenset[str]:
+    with SessionLocal() as db:  # queried once, then cached
+        return intent.dish_words(db)
+
+
+def _base(name: str) -> str:
+    """A dish name without its size: sizes of one dish ("Kadai Paneer (Large)") are one dish."""
+    return re.sub(r"\s*\(.*\)$", "", name)
+
+
 def _absorb(state: GenieState, text: str) -> RequestConstraints:
     """This message's constraints merged into the chat's ("start over" clears them)."""
-    found, reset = extract(text)
+    found, reset = extract(text, _dish_words())
     return (RequestConstraints() if reset else _constraints(state)).merge(found)
 
 
@@ -143,20 +154,24 @@ def _extra(state: GenieState) -> RequestConstraints:
 
 
 def _chat_conflicts(dish: Dish, extra: RequestConstraints) -> list[str]:
-    """Why a dish breaks a restriction the user stated in this chat (allergens, diet)."""
+    """Why a dish breaks what the user said in this chat (allergens, diet, dishes turned down)."""
     out = [f"{dish.name} contains {a}" for a in dish.allergens if a in extra.allergens]
     if extra.diet and not diet_allows(extra.diet, dish):
         out.append(f"{dish.name} is not {extra.diet}")
+    if avoids(dish.name, extra.avoid):
+        out.append(f"the user said no {', '.join(extra.avoid)}")
     return out
 
 
 def _chat_check(name: str, args: dict, user_id: str, extra: RequestConstraints) -> dict | None:
     """Graph code enforces the chat's hard restrictions before a cart change or a preview; the
     MCP tools keep enforcing the profile. Returns an error for the LLM, or None."""
-    if not (extra.allergens or extra.diet):
+    if not (extra.allergens or extra.diet or extra.avoid):
         return None
     with SessionLocal() as db:
         if name == "preview_order":
+            # A dish turned down only stops new additions; what's in the cart stays the user's call.
+            extra = extra.model_copy(update={"avoid": []})
             user = db.get(User, uuid.UUID(user_id))
             dishes = [d for _, d in handlers._lines(db, handlers._cart(db, user))]
         else:
@@ -187,13 +202,17 @@ def _heard(state: GenieState, said: list[AnyMessage]) -> dict:
     }
 
 
-def _options(user_id: str, dish_ids: list[str], extra: RequestConstraints) -> list[dict]:
+def _options(
+    user_id: str, dish_ids: list[str], extra: RequestConstraints, seen: list[str] = ()
+) -> list[dict]:
     """Option cards for show_options. Unknown, unsafe or closed dishes are dropped in code,
-    and so are dishes that break a restriction the user stated in this chat."""
+    and so are dishes that break what the user said in this chat. Dishes already shown in this
+    chat are dropped too whenever a new one is left ("show me more" means new ones); only when
+    every one was shown before (the user asked to see them again) do they stay."""
     out = []
     with SessionLocal() as db:
         user = db.get(User, uuid.UUID(user_id))
-        for dish_id in dish_ids[:3]:
+        for dish_id in dish_ids[:6]:
             dish = db.get(Dish, str(dish_id).strip().upper())
             if dish is None or dish_conflicts(dish, user) or _chat_conflicts(dish, extra):
                 continue
@@ -213,7 +232,8 @@ def _options(user_id: str, dish_ids: list[str], extra: RequestConstraints) -> li
                     "eta_minutes": dish.prep_minutes + handlers._travel(restaurant, user),
                 }
             )
-    return out
+    fresh = [o for o in out if _base(o["name"]) not in seen]
+    return (fresh or out)[:3]
 
 
 def _summary(name: str, result: ToolResult) -> str:
@@ -242,12 +262,13 @@ DISH_KEYS = ("dish_id", "name", "price", "spice_level", "veg_type", "eta_minutes
 BIG_RESULTS = {"search_restaurants", "get_menu"}  # shortened once the user has moved on
 
 
-def _for_llm(name: str, data: dict) -> dict:
+def _for_llm(name: str, data: dict, avoid: list[str] = ()) -> dict:
     """What the LLM sees of a tool result: what it needs to choose and explain, nothing more.
 
     Leaves out restaurant descriptions (untrusted text, so the LLM never sees them) and lists
-    dishes the user can't have only by name and reason. The full result still goes to the web
-    app's trace. Keeps requests small enough for free tiers (Groq allows 8,000 tokens a minute).
+    dishes the user can't have only by name and reason, and leaves out dishes the user turned
+    down in this chat ("no dosa"). The full result still goes to the web app's trace. Keeps
+    requests small enough for free tiers (Groq allows 8,000 tokens a minute).
     """
     if "error" in data:
         keys = ("error", "message", "details", "suggestions")
@@ -256,7 +277,11 @@ def _for_llm(name: str, data: dict) -> dict:
         restaurants = [
             {
                 **{k: r[k] for k in ("restaurant_id", "name", "cuisine", "rating", "eta_minutes")},
-                "dishes": [{k: d[k] for k in DISH_KEYS} for d in r["matching_safe_dishes"]],
+                "dishes": [
+                    {k: d[k] for k in DISH_KEYS}
+                    for d in r["matching_safe_dishes"]
+                    if not avoids(d["name"], avoid)
+                ],
             }
             for r in data["restaurants"]
         ]
@@ -266,7 +291,9 @@ def _for_llm(name: str, data: dict) -> dict:
         return {
             **{k: data[k] for k in ("restaurant_id", "name", "cuisine", "is_open", "note")},
             "dishes_you_can_order": [
-                {k: d[k] for k in DISH_KEYS} for d in dishes if d["allowed_for_user"]
+                {k: d[k] for k in DISH_KEYS}
+                for d in dishes
+                if d["allowed_for_user"] and not avoids(d["name"], avoid)
             ],
             "not_for_this_user": [
                 f"{d['name']}: {', '.join(d['conflicts'])}"
@@ -279,8 +306,10 @@ def _for_llm(name: str, data: dict) -> dict:
     return data
 
 
-def _tool_message(call_id: str, name: str, result: ToolResult) -> ToolMessage:
-    data = _for_llm(name, result.data)
+def _tool_message(
+    call_id: str, name: str, result: ToolResult, avoid: list[str] = ()
+) -> ToolMessage:
+    data = _for_llm(name, result.data, avoid)
     content = json.dumps(data, separators=(",", ":"), ensure_ascii=False, default=str)
     status = "success" if result.ok else "error"
     # artifact: the one-line summary that replaces a big result in later turns
@@ -342,10 +371,11 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     get_stream_writer()({"type": "cart", "data": snap["cart"]})
     has_context = bool(snap["cart"]["items"] or snap["order"]) or len(state["messages"]) > 1
     text = _text(state["messages"][-1])
-    found, _ = extract(text)
+    found, reset = extract(text, _dish_words())
     # A stated restriction ("something without dairy", "under 300") is something to act on;
     # a bare quantity ("make it two" in a new chat) still needs a question.
-    has_context = has_context or found.model_copy(update={"quantity": None}) != RequestConstraints()
+    bare = found.model_copy(update={"quantity": None, "wanted": []})
+    has_context = has_context or bare != RequestConstraints()
     ask = intent.should_ask(text, snap["vocab"], has_context)
     lang = intent.reply_language(text, state.get("lang", "en"))  # in code, not by the LLM
     profile = snap["profile"]
@@ -353,6 +383,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     request = constraints.for_profile(profile["diet"], profile["allergens"])
     get_stream_writer()({"type": "constraints", "data": {"labels": request.labels()}})
     picked = _picked(text, state.get("shown") or [], snap["cart"])
+    seen = [] if reset else state.get("seen") or []
     return Command(
         goto="pick" if picked else ("ask" if ask else "agent"),
         update={
@@ -364,6 +395,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
                 snap["memory"],
                 lang,
                 request.describe(),
+                seen,
             ),
             "budget": profile["default_budget"],
             "constraints": constraints.model_dump(),
@@ -372,6 +404,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
             "pending": None,
             "pending_cancel": None,
             "shown": [],
+            "seen": seen,
         },
     )
 
@@ -465,7 +498,8 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
             write({"type": "tool_call", "data": {"id": call["id"], "name": name, "args": args}})
             if name == "show_options":
                 ids = args.get("dish_ids") or []
-                shown = await asyncio.to_thread(_options, ctx.user_id, ids, extra)
+                seen = state.get("seen") or []
+                shown = await asyncio.to_thread(_options, ctx.user_id, ids, extra, seen)
                 result = ToolResult(bool(shown), {"options": shown, "next_step": PICK_FIRST})
                 if not shown:
                     result.data = {
@@ -530,7 +564,7 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
                         f"{extra.max_eta} min you asked for."
                     )
                 pending["warnings"] = warnings
-            out.append(_tool_message(call["id"], name, result))
+            out.append(_tool_message(call["id"], name, result, extra.avoid))
 
     said_something = bool(_text(ai).strip())
     if pending:
@@ -552,7 +586,9 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
         if not said_something:
             out.append(AIMessage(intro or prompts.text("options", state.get("lang", "en"))))
         cards = [{"dish_id": o["dish_id"], "restaurant_id": o["restaurant_id"]} for o in shown]
-        return Command(goto=END, update={"messages": out, "shown": cards})
+        seen = state.get("seen") or []
+        seen = seen + [n for n in dict.fromkeys(_base(o["name"]) for o in shown) if n not in seen]
+        return Command(goto=END, update={"messages": out, "shown": cards, "seen": seen})
     return Command(goto="agent", update={"messages": out})
 
 
@@ -604,6 +640,7 @@ async def confirm_gate(state: GenieState, runtime: Runtime[GenieContext]) -> Com
         write({"type": "order", "data": result.data})
         said.append(AIMessage(prompts.placed_message(result.data, lang)))
         update["constraints"] = {}  # that request is done: its constraints too
+        update["seen"] = []
     else:
         said.append(AIMessage(prompts.failed_message(result.data, lang)))
     return Command(goto=END, update=update)

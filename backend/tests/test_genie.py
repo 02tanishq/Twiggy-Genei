@@ -767,6 +767,103 @@ def test_extract_constraints(text, field, value):
     assert getattr(extract(text)[0], field) == value
 
 
+# ---------- dishes turned down, no repeated options ----------
+
+
+def _open_veg(db, test=lambda d: True):
+    """An open Bengaluru dish the default test profile (veg, peanut allergy) can have."""
+    return find_dish(
+        db, where=lambda d: d.veg_type == "veg" and "peanut" not in d.allergens and test(d)
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "avoid"),
+    [
+        ("dosa vosa nhi khana, kuch full dinner batao", ["dosa"]),
+        ("maine mana kara hai ki dosa nhi chahiye", ["dosa"]),
+        ("not kadai paneer or pav bhaji", ["kadai paneer", "pav bhaji"]),
+        ("no dosa, give me paneer", ["dosa"]),  # paneer is asked for, not turned down
+        ("i don't want dosas", ["dosa"]),
+        ("dosa hai ki nahi?", []),  # a question, not a no
+        ("no egg please", []),  # an allergen, read as one
+    ],  # fmt: skip
+)
+def test_extract_turned_down_dishes(db, text, avoid):
+    from app.agent.constraints import extract
+    from app.agent.intent import dish_words
+
+    assert extract(text, dish_words(db))[0].avoid == avoid
+
+
+def test_asking_for_the_dish_again_lifts_the_no(db):
+    from app.agent.constraints import RequestConstraints, extract
+    from app.agent.intent import dish_words
+
+    said = RequestConstraints().merge(extract("dosa nahi chahiye", dish_words(db))[0])
+    assert said.labels() == ["not dosa"]
+    assert said.merge(extract("paneer tikka chahiye", dish_words(db))[0]).avoid == ["dosa"]
+    assert said.merge(extract("ok, masala dosa de do", dish_words(db))[0]).avoid == []
+
+
+def test_turned_down_dish_is_hidden_from_the_llm_and_the_cards(db):
+    dosa = _open_veg(db, lambda d: "Dosa" in d.name)
+    others = [
+        _open_veg(db, lambda d: "Paneer" in d.name),
+        _open_veg(db, lambda d: "Chole" in d.name),
+    ]
+
+    def offer(messages):
+        names = [d["name"] for r in last_result(messages)["restaurants"] for d in r["dishes"]]
+        assert names and not [n for n in names if "Dosa" in n]  # the LLM never sees one
+        return call("show_options", dish_ids=[dosa.id, *(o.id for o in others)])
+
+    with genie(call("search_restaurants", cuisine="South Indian"), offer) as (chat, _):
+        events = chat.say("dosa vosa nhi khana, kuch aur dikhao")
+        (cards,) = kinds(events, "options")
+        assert [o["dish_id"] for o in cards["options"]] == [o.id for o in others]
+        assert "not dosa" in kinds(events, "constraints")[0]["labels"]
+
+
+def test_turned_down_dish_is_added_only_once_asked_for_again(db):
+    dosa = _open_veg(db, lambda d: "Dosa" in d.name)
+    steps = (
+        call("add_to_cart", dish_id=dosa.id),
+        AIMessage("You said no dosa, so I left it out."),
+        call("add_to_cart", dish_id=dosa.id),
+        AIMessage("Added."),
+    )
+    with genie(*steps) as (chat, _):
+        events = chat.say("dosa nahi chahiye, kuch spicy do")
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "add_to_cart"]
+        assert result["result"]["error"] == "CHAT_RESTRICTION"
+        events = chat.say(f"ok fine, {dosa.name.split(' (')[0]} hi de do")
+        (result,) = [r for r in kinds(events, "tool_result") if r["name"] == "add_to_cart"]
+        assert result["ok"], result
+
+
+def test_more_options_are_new_dishes(db):
+    dishes = []
+    for _ in range(5):  # five different dishes (not sizes of one)
+        taken = {d.name.split(" (")[0] for d in dishes}
+        dishes.append(_open_veg(db, lambda d, taken=taken: d.name.split(" (")[0] not in taken))
+    a, b, c, d, e = dishes
+    first = ", ".join(x.name.split(" (")[0] for x in (a, b, c))
+
+    def more(messages):
+        assert f"Options shown already in this chat: {first}" in messages[0].content
+        return call("show_options", dish_ids=[a.id, d.id, e.id])
+
+    steps = (call("show_options", dish_ids=[a.id, b.id, c.id]), more,
+             call("show_options", dish_ids=[a.id, b.id, c.id]))  # fmt: skip
+    with genie(*steps) as (chat, _):
+        chat.say("something spicy")
+        (cards,) = kinds(chat.say("kuch aur option batao"), "options")
+        assert [o["dish_id"] for o in cards["options"]] == [d.id, e.id]  # the repeat is dropped
+        (cards,) = kinds(chat.say("show me the earlier ones again"), "options")
+        assert len(cards["options"]) == 3  # all shown before: the user asked to see them again
+
+
 # ---------- fast path for option-card clicks, caching, timing ----------
 
 

@@ -54,6 +54,19 @@ def vocabulary(db: Session) -> frozenset[str]:
     return _vocab
 
 
+_dish_words: frozenset[str] | None = None
+
+
+def dish_words(db: Session) -> frozenset[str]:
+    """Words of dish names ("dosa", "kadai", "paneer"), for dislikes like "no dosa" (computed
+    once; the menu is static). Sizes in brackets ("Regular", "Combo") and "veg" don't count."""
+    global _dish_words
+    if _dish_words is None:
+        names = [re.sub(r"\(.*?\)", "", name) for name in db.scalars(select(Dish.name))]
+        _dish_words = frozenset(w for name in names for w in _words(name) if len(w) >= 3) - {"veg"}
+    return _dish_words
+
+
 def should_ask(text: str, vocab: frozenset[str], has_context: bool) -> bool:
     """True when the message gives nothing to act on and there's nothing to resolve it against.
 

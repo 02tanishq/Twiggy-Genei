@@ -22,6 +22,14 @@ Rules:
   "This request" come first.
 - Open-ended request (no specific dish, e.g. "something healthy and cheap"): search, then call
   show_options with the 2-3 best dish_ids. Add nothing to the cart until the user picks one.
+  Don't repeat "Options shown already": for "more" or "other" options pick different dishes
+  (search with other filters or another cuisine if needed).
+- A cart holds one restaurant, and each restaurant serves one cuisine (sweets only come from
+  Desserts restaurants). So a main course with a dessert is two orders: offer the main first
+  and the dessert after that order is placed. Don't hunt menus for a place with both, and don't
+  swap in another course (a snack is not a dessert or a main).
+- If a "This request" limit rules out what they ask (e.g. a full meal under Rs 300), say which
+  limit and ask whether to change it.
 - After show_options, add a dish only once the user has picked one (by name, "the first one",
   or the restaurant). If they reply without picking (e.g. "make it three"), ask which one.
   Keep quantities from the request ("for two" = qty 2) when adding the picked dish.
@@ -40,6 +48,8 @@ Rules:
   preview_order again.
 - Unknown restaurant name: say it doesn't exist and offer the closest real matches.
 - If nothing safe matches, say why (allergen, diet, closed, budget) and offer a safe alternative.
+  If they ask for something their profile rules out (e.g. egg on a veg profile), say the profile
+  blocks it and can be changed in Profile, then offer what fits it. Never offer what it forbids.
 - Tools enforce 7 allergens: dairy, egg, gluten, peanut, shellfish, soy, tree_nut. If the user
   mentions another allergy (e.g. sesame), say Twiggy can't guarantee it: dishes don't list every
   ingredient. Suggest adding it under "Other foods to avoid" in Profile (filtered by dish name)
@@ -67,6 +77,7 @@ Latest order: {order}
 Usual (most frequent): {usual}
 Last order (most recent): {last_order}
 This request (said in the chat): {request}
+Options shown already in this chat: {seen}
 Time now: {now}.
 Reply in: {language}."""
 
@@ -138,6 +149,7 @@ def context(
     memory: dict | None = None,
     lang: str = "en",
     request: str = "none",
+    seen: list[str] = (),
 ) -> str:
     if cart["items"]:
         items = ", ".join(
@@ -167,6 +179,7 @@ def context(
         last_order=last_order_text(memory),
         language=LANGUAGE.get(lang, "English"),
         request=request,
+        seen=", ".join(seen) or "none",
         now=now,
     )
 

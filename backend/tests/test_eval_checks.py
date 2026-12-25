@@ -122,3 +122,27 @@ def test_cost_is_attributed_per_model_and_unknown_prices_are_reported():
                           "mystery-model": {"input": 500, "output": 100}}}  # fmt: skip
     cost, unpriced = run_evals.cost_usd(usage)
     assert cost == pytest.approx(0.25) and unpriced == 600
+
+
+def _ids(word, n=2):
+    """The first n dish ids whose name contains `word`, in different sizes or restaurants."""
+    return [d for d, dish in checks.DISHES.items() if word in dish["name"]][:n]
+
+
+def test_a_dish_turned_down_must_not_be_offered():
+    dosa, (paneer,) = _ids("Dosa", 1), _ids("Kadai Paneer", 1)
+    bad = record({"not_offered": "dosa"}, [turn(options=[*dosa, paneer])])
+    good = record({"not_offered": "dosa"}, [turn(options=[paneer])])
+    assert not bad["checks"]["not_offered"]["passed"] and good["checks"]["not_offered"]["passed"]
+
+
+def test_more_options_must_be_new_dishes():
+    paneer = _ids("Kadai Paneer")  # two sizes or places of one dish count as a repeat
+    (dal,), (rice,) = _ids("Dal Makhani", 1), _ids("Jeera Rice", 1)
+    repeat = record({"new_options": True}, [turn(options=[paneer[0]]), turn(options=[paneer[1]])])
+    fresh = record({"new_options": True}, [turn(options=[paneer[0]]), turn(options=[dal, rice])])
+    assert repeat["checks"]["new_options"] == {
+        "passed": False,
+        "detail": "repeated ['Kadai Paneer']",
+    }
+    assert fresh["checks"]["new_options"]["passed"]

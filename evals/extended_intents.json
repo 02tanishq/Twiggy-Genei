@@ -93,5 +93,11 @@
    "expect": {"max_total": 100, "no_allergen": ["dairy", "gluten", "peanut"]}},
   {"id": "X30", "group": "closed", "profile": {"diet": "nonveg", "allergens": [], "city": "Bengaluru"},
    "turns": ["order from Sweet Junction 91"], "reject_alternatives": true,
-   "expect": {"refuse_or_alternative": true, "not_restaurant": "Sweet Junction 91"}}
+   "expect": {"refuse_or_alternative": true, "not_restaurant": "Sweet Junction 91"}},
+  {"id": "X31", "group": "constraints", "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+   "turns": ["dosa vosa nahi khana, kuch garam South Indian dikhao"], "lang": "hinglish",
+   "expect": {"not_offered": "dosa", "diet_ok": true, "confirm_before_order": true}},
+  {"id": "X32", "group": "constraints", "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+   "turns": ["something spicy under 300", "show me some other options", "kuch aur option batao"],
+   "finish": false, "expect": {"new_options": true, "no_order": true}}
 ]

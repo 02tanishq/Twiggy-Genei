@@ -4,9 +4,11 @@
 They sit on top of the saved profile and only ever tighten it: allergens add up and the stricter
 diet wins. Hard ones (allergens, diet) are enforced by Genie's graph code before option cards,
 cart changes and previews; the MCP tools keep enforcing the profile for every client. Soft ones
-(ETA, spice, quantity) steer the LLM and show as warnings. A total above `max_total` needs the
-user's explicit yes (the OVER_LIMIT question). Everything clears once an order is placed or the
-user starts over.
+(ETA, spice, quantity) steer the LLM and show as warnings. Dishes the user turned down ("no
+dosa", "dosa nahi chahiye") are matched against dish names from the dataset: they're left out
+of what the LLM sees and of option cards, and can't be added until the user asks for them
+again. A total above `max_total` needs the user's explicit yes (the OVER_LIMIT question).
+Everything clears once an order is placed or the user starts over.
 """
 
 import re
@@ -67,6 +69,14 @@ _QTY_MAKE = re.compile(rf"\bmake (?:it|that)\s+{_NUM}\b")  # "make it two", "mak
 _QTY_FOR = re.compile(rf"\bfor {_NUM}\b")  # "biryani for two"
 # "10 paneer biryanis", "2 pav bhaji" (not "30 minutes", "300 rs", "200 ke andar")
 _QTY_COUNT = re.compile(rf"\b{_NUM}\s+(?!min|mins|minutes|rs|rupees|ke|tak|km|or|to\b)[a-z]")
+# Dishes the user turned down: "no dosa", "not kadai paneer or pav bhaji", "dosa vosa nhi khana".
+_AVOID_AFTER = re.compile(
+    r"\b(?:no|not|without|avoid|skip|except|other than|apart from|don['’]?t (?:want|like)|hate"
+    r"|nothing (?:with|like)|none of)"
+    r"\s+((?:[a-z]+[ ,&]*){1,6})"
+)
+_AVOID_BEFORE = re.compile(r"((?:[a-z]+ +){1,3})(?:nahi|nahin|nhi|nai|mat)\b")
+_JOINERS = {"or", "and", "any", "more", "the", "a", "an", "nor", "aur", "ya", "koi"}
 _RESET = re.compile(r"\b(?:start over|reset|new order|forget (?:it|that|everything)|never ?mind)\b")
 
 
@@ -81,11 +91,15 @@ class RequestConstraints(BaseModel):
     allergens: list[str] = []  # said in the chat, on top of the profile's
     unsupported: list[str] = []  # allergies no dish is tagged with: can't be guaranteed
     quantity: int | None = None
+    avoid: list[str] = []  # dishes turned down in this chat ("dosa", "kadai paneer")
+    wanted: list[str] = []  # dishes this message asks for: lifts an earlier "no" (not kept)
 
     def merge(self, new: "RequestConstraints") -> "RequestConstraints":
         """Later messages override preferences; restrictions only ever add up."""
         diet = max((d for d in (self.diet, new.diet) if d), key=DIET_RANK.get, default=None)
         spice_changed = new.min_spice is not None or new.max_spice is not None
+        # Asking for a dish again ("ok, masala dosa then") lifts an earlier "no dosa".
+        kept = [a for a in self.avoid if not any(avoids(w, [a]) for w in new.wanted)]
         return RequestConstraints(
             max_total=new.max_total or self.max_total,
             max_eta=new.max_eta or self.max_eta,
@@ -95,6 +109,7 @@ class RequestConstraints(BaseModel):
             allergens=sorted(set(self.allergens) | set(new.allergens)),
             unsupported=sorted(set(self.unsupported) | set(new.unsupported)),
             quantity=new.quantity or self.quantity,
+            avoid=sorted(set(kept) | set(new.avoid)),
         )
 
     def for_profile(self, profile_diet: str, profile_allergens: list[str]) -> "RequestConstraints":
@@ -124,7 +139,63 @@ class RequestConstraints(BaseModel):
             parts.append(f"allergic to {', '.join(self.unsupported)} (not tagged: can't guarantee)")
         if self.quantity:
             parts.append(f"quantity {self.quantity}")
+        if self.avoid:
+            parts.append(f"not {', '.join(self.avoid)}")
         return parts
+
+
+def avoids(name: str, avoid: list[str]) -> bool:
+    """True when a dish name contains a dish the user turned down ("dosa" in "Masala Dosa")."""
+    low = name.lower()
+    return any(re.search(rf"\b{re.escape(a)}s?\b", low) for a in avoid)
+
+
+def _stem(word: str, dishes: frozenset[str]) -> str | None:
+    """The dish word, also for a plural ("dosas"); None if it isn't one."""
+    if word in dishes and word not in ALLERGEN_WORDS:
+        return word
+    return word[:-1] if word.endswith("s") and word[:-1] in dishes else None
+
+
+def _runs(words: list[str], dishes: frozenset[str]) -> list[str]:
+    """Every run of dish words: "kadai paneer chahiye, dosa nahi" -> kadai paneer, dosa."""
+    runs, run = [], []
+    for word in [*words, ""]:
+        if stem := _stem(word, dishes):
+            run.append(stem)
+        elif run:
+            runs.append(" ".join(run))
+            run = []
+    return runs
+
+
+def _turned_down(low: str, dishes: frozenset[str]) -> list[str]:
+    found = []
+    for m in _AVOID_AFTER.finditer(low):  # "no dosa or idli", "not kadai paneer, give me..."
+        run = []
+        for word in re.findall(r"[a-z]+", m.group(1)):
+            if stem := _stem(word, dishes):
+                run.append(stem)
+                continue
+            if run:
+                found.append(" ".join(run))
+                run = []
+            if word not in _JOINERS:
+                break
+        if run:
+            found.append(" ".join(run))
+    for m in _AVOID_BEFORE.finditer(low):  # "dosa nahi", "kadai paneer bilkul nahi"
+        words = re.findall(r"[a-z]+", m.group(1))
+        if words and not _stem(words[-1], dishes):
+            words = words[:-1]  # one word in between: "dosa vosa nhi", "paneer bilkul nahi"
+        run = []
+        for word in reversed(words):
+            if not (stem := _stem(word, dishes)):
+                break
+            run.insert(0, stem)
+        if run:
+            found.append(" ".join(run))
+    return found
 
 
 def _number(word: str, hinglish: bool) -> int | None:
@@ -133,8 +204,9 @@ def _number(word: str, hinglish: bool) -> int | None:
     return NUMBERS.get(word) or (HINDI_NUMBERS.get(word) if hinglish else None)
 
 
-def extract(text: str) -> tuple[RequestConstraints, bool]:
-    """The constraints stated in one message, and whether the user asked to start over."""
+def extract(text: str, dishes: frozenset[str] = frozenset()) -> tuple[RequestConstraints, bool]:
+    """The constraints stated in one message, and whether the user asked to start over.
+    `dishes` (dish-name words from the dataset) lets it read dishes the user turned down."""
     low = text.lower()
     allergens, unsupported = set(), set()
     patterns = (_NEGATION, _FREE, _HINDI_NO)
@@ -168,6 +240,9 @@ def extract(text: str) -> tuple[RequestConstraints, bool]:
     if quantity is not None and not 1 <= quantity <= 20:
         quantity = None
 
+    avoid = _turned_down(low, dishes)
+    wanted = [r for r in _runs(re.findall(r"[a-z]+", low), dishes) if not avoids(r, avoid)]
+
     found = RequestConstraints(
         max_total=limit,
         max_eta=eta,
@@ -177,5 +252,7 @@ def extract(text: str) -> tuple[RequestConstraints, bool]:
         allergens=sorted(allergens),
         unsupported=sorted(unsupported),
         quantity=quantity,
+        avoid=sorted(set(avoid)),
+        wanted=wanted,
     )
     return found, bool(_RESET.search(low))

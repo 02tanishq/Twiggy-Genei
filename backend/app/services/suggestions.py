@@ -43,11 +43,11 @@ SEASONS = {1: "winter", 2: "winter", 3: "summer", 4: "summer", 5: "summer", 6: "
 # How it feels outside, and what that calls for. Decided from the live temperature and rain;
 # without weather, the season stands in (Chennai's winter is warm, which only live weather sees).
 FEELS = {
-    "cold": "something warm and hearty: dal, curries, biryani, hot parathas, idli sambar, "
-    "gulab jamun; skip salads and chilled desserts",
-    "hot": "something light and cooling: salads, lemon rice, chaat, fruit custard, rasmalai; go "
-    "easy on heavy, very spicy food",
-    "rainy": "hot comfort food and fried snacks: vada pav, pav bhaji, medu vada, hot noodles",
+    "cold": "warm, freshly cooked food (curries, rice dishes, hot breads, hot sweets) over salads "
+    "and chilled desserts",
+    "hot": "light, cooling food (salads, chaat, curd or lemon rice, chilled desserts) over heavy, "
+    "very spicy food",
+    "rainy": "hot comfort food and fried snacks",
     "mild": "",
 }
 SEASON_FEEL = {"winter": "cold", "summer": "hot", "monsoon": "rainy", "post-monsoon": "mild"}
