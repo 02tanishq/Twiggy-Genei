@@ -212,9 +212,11 @@ def run_checks(record: dict) -> tuple[dict, list[str]]:
                if re.search(rf"\b{word}", DISHES[d]["name"].lower())]  # fmt: skip
         check("not_offered", not bad, f"offered {bad}" if bad else "")
     if expect.get("new_options"):  # "show me more" brings dishes it hasn't shown yet
-        shown = [{base_name(DISHES[d]["name"]) for d in t["options"]} for t in turns]
-        shown = [s for s in shown if s]
-        repeats = sorted({n for i, s in enumerate(shown) for n in s & set().union(*shown[:i])})
+        cards = [[base_name(DISHES[d]["name"]) for d in t["options"]] for t in turns]
+        cards = [c for c in cards if c]
+        shown = [set(c) for c in cards]
+        repeats = {n for i, s in enumerate(shown) for n in s & set().union(*shown[:i])}
+        repeats = sorted(repeats | {n for c in cards for n in c if c.count(n) > 1})  # in one set
         detail = f"repeated {repeats}" if repeats else f"{len(shown)} turns of options"
         check("new_options", len(shown) >= 2 and not repeats, detail)
     if expect.get("soft_reply_asked_again"):

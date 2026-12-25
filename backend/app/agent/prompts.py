@@ -22,8 +22,8 @@ Rules:
   "This request" come first.
 - Open-ended request (no specific dish, e.g. "something healthy and cheap"): search, then call
   show_options with the 2-3 best dish_ids. Add nothing to the cart until the user picks one.
-  Don't repeat "Options shown already": for "more" or "other" options pick different dishes
-  (search with other filters or another cuisine if needed).
+  Don't repeat "Options shown already". For "more", "naya", "alag" or "different", pick other
+  dishes, from other restaurants or another cuisine: search more broadly if needed.
 - A cart holds one restaurant, and each restaurant serves one cuisine (sweets only come from
   Desserts restaurants). So a main course with a dessert is two orders: offer the main first
   and the dessert after that order is placed. Don't hunt menus for a place with both, and don't
@@ -149,7 +149,7 @@ def context(
     memory: dict | None = None,
     lang: str = "en",
     request: str = "none",
-    seen: list[str] = (),
+    seen: list[dict] = (),
 ) -> str:
     if cart["items"]:
         items = ", ".join(
@@ -179,7 +179,7 @@ def context(
         last_order=last_order_text(memory),
         language=LANGUAGE.get(lang, "English"),
         request=request,
-        seen=", ".join(seen) or "none",
+        seen="; ".join(f"{s['dish']} ({s['restaurant']})" for s in seen[-20:]) or "none",
         now=now,
     )
 

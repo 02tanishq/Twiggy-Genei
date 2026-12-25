@@ -11,6 +11,7 @@ only ever reach the user as a question: cancel_gate cancels after their yes.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
+from sqlalchemy import select
 
 from app.agent import intent, prompts
 from app.agent.constraints import RequestConstraints, avoids, extract
@@ -202,38 +204,108 @@ def _heard(state: GenieState, said: list[AnyMessage]) -> dict:
     }
 
 
+def _seen(state: GenieState) -> list[dict]:
+    """Options shown in this chat: {"dish", "restaurant"} (older chats kept dish names only)."""
+    return [
+        s if isinstance(s, dict) else {"dish": s, "restaurant": ""} for s in state.get("seen") or []
+    ]
+
+
+def _turn_pool(messages: list[AnyMessage]) -> list[str]:
+    """Dish ids the LLM saw in this turn's search and menu results, latest results first."""
+    ids: list[str] = []
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, ToolMessage) and message.name in ("search_restaurants", "get_menu"):
+            try:
+                data = json.loads(message.content)
+            except ValueError:
+                continue
+            ids += [d["dish_id"] for r in data.get("restaurants", []) for d in r["dishes"]]
+            ids += [d["dish_id"] for d in data.get("dishes_you_can_order", [])]
+    return ids
+
+
+_AGAIN = re.compile(r"\b(?:again|earlier|previous|first ones?|pehle wal[aeiy]|wapas|dobara)\b")
+
+
 def _options(
-    user_id: str, dish_ids: list[str], extra: RequestConstraints, seen: list[str] = ()
+    user_id: str,
+    picks: list[str],
+    extra: RequestConstraints,
+    seen: list[dict] = (),
+    pool: list[str] = (),
+    asked: str = "",
 ) -> list[dict]:
-    """Option cards for show_options. Unknown, unsafe or closed dishes are dropped in code,
-    and so are dishes that break what the user said in this chat. Dishes already shown in this
-    chat are dropped too whenever a new one is left ("show me more" means new ones); only when
-    every one was shown before (the user asked to see them again) do they stay."""
-    out = []
+    """Option cards for show_options, chosen in code from the LLM's picks, then from this turn's
+    search results (`pool`), so a poor pick never means the same food again.
+
+    Dropped: unknown, unsafe or closed dishes, and anything that breaks what the user said in
+    this chat. One card per dish: other sizes or restaurants of a dish aren't new options, unless
+    the user named that dish (`asked` is their message). Dishes shown earlier in this chat are
+    skipped unless named or asked for again ("pehle wale"). Results from restaurants not shown
+    yet come before the rest.
+    """
+    named = extract(asked, _dish_words())[0].wanted
+    again = bool(_AGAIN.search(asked.lower()))
+    shown_dishes = {s["dish"] for s in seen}
+    shown_places = {s["restaurant"] for s in seen}
+    picks = [str(i).strip().upper() for i in picks[:6]]
+    ids = list(dict.fromkeys([*picks, *pool]))
     with SessionLocal() as db:
         user = db.get(User, uuid.UUID(user_id))
-        for dish_id in dish_ids[:6]:
-            dish = db.get(Dish, str(dish_id).strip().upper())
-            if dish is None or dish_conflicts(dish, user) or _chat_conflicts(dish, extra):
-                continue
-            restaurant = db.get(Restaurant, dish.restaurant_id)
-            if not restaurant.is_open:
-                continue
-            out.append(
-                {
-                    "dish_id": dish.id,
-                    "name": dish.name,
-                    "price": dish.price,
-                    "veg_type": dish.veg_type,
-                    "spice_level": dish.spice_level,
-                    "rating": dish.rating,
-                    "restaurant_id": restaurant.id,
-                    "restaurant_name": restaurant.name,
-                    "eta_minutes": dish.prep_minutes + handlers._travel(restaurant, user),
-                }
+        dishes = {d.id: d for d in db.scalars(select(Dish).where(Dish.id.in_(ids)))}
+        wanted_places = {d.restaurant_id for d in dishes.values()}
+        places = {
+            r.id: r for r in db.scalars(select(Restaurant).where(Restaurant.id.in_(wanted_places)))
+        }
+        allowed = [
+            dishes[i]
+            for i in ids
+            if i in dishes
+            and places[dishes[i].restaurant_id].is_open
+            and not dish_conflicts(dishes[i], user)
+            and not _chat_conflicts(dishes[i], extra)
+        ]
+
+        chosen: list[Dish] = []
+
+        def fits(dish: Dish) -> bool:
+            base, by_name = _base(dish.name), avoids(dish.name, named)
+            if base in shown_dishes and not (again or by_name):
+                return False
+            return not any(
+                _base(c.name) == base and (c.restaurant_id == dish.restaurant_id or not by_name)
+                for c in chosen
             )
-    fresh = [o for o in out if _base(o["name"]) not in seen]
-    return (fresh or out)[:3]
+
+        for tier in ("picked", "new place", "rest"):
+            for dish in allowed:
+                place = places[dish.restaurant_id]
+                if len(chosen) == 3 or (tier == "picked") != (dish.id in picks):
+                    continue
+                if tier == "new place" and (
+                    place.name in shown_places or place.id in {c.restaurant_id for c in chosen}
+                ):
+                    continue
+                if fits(dish):
+                    chosen.append(dish)
+        return [
+            {
+                "dish_id": dish.id,
+                "name": dish.name,
+                "price": dish.price,
+                "veg_type": dish.veg_type,
+                "spice_level": dish.spice_level,
+                "rating": dish.rating,
+                "restaurant_id": dish.restaurant_id,
+                "restaurant_name": places[dish.restaurant_id].name,
+                "eta_minutes": dish.prep_minutes
+                + handlers._travel(places[dish.restaurant_id], user),
+            }
+            for dish in chosen
+        ]
 
 
 def _summary(name: str, result: ToolResult) -> str:
@@ -350,12 +422,16 @@ def _ask(
         payload = {**payload, "question": question}
 
 
-async def _app_call(ctx: GenieContext, name: str, args: dict) -> ToolResult:
-    """A tool call made by graph code after the user's yes, shown in the trace as 'by app'."""
+async def _app_call(ctx: GenieContext, name: str, args: dict, session=None) -> ToolResult:
+    """A tool call made by graph code (after the user's yes, or to widen a search for option
+    cards), shown in the trace as 'by app'."""
     write = get_stream_writer()
-    call_id = f"gate-{uuid.uuid4().hex[:8]}"
+    call_id = f"app-{uuid.uuid4().hex[:8]}"
     write({"type": "tool_call", "data": {"id": call_id, "name": name, "args": args, "by": "app"}})
-    async with mcp_session(ctx.app, ctx.token) as session:
+    if session is None:
+        async with mcp_session(ctx.app, ctx.token) as session:
+            result = await call_tool(session, name, args)
+    else:
         result = await call_tool(session, name, args)
     summary = _summary(name, result)
     data = {"id": call_id, "name": name, "ok": result.ok, "summary": summary, "result": result.data}
@@ -383,7 +459,7 @@ async def load_context(state: GenieState, runtime: Runtime[GenieContext]) -> Com
     request = constraints.for_profile(profile["diet"], profile["allergens"])
     get_stream_writer()({"type": "constraints", "data": {"labels": request.labels()}})
     picked = _picked(text, state.get("shown") or [], snap["cart"])
-    seen = [] if reset else state.get("seen") or []
+    seen = [] if reset else _seen(state)
     return Command(
         goto="pick" if picked else ("ask" if ask else "agent"),
         update={
@@ -498,14 +574,29 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
             write({"type": "tool_call", "data": {"id": call["id"], "name": name, "args": args}})
             if name == "show_options":
                 ids = args.get("dish_ids") or []
-                seen = state.get("seen") or []
-                shown = await asyncio.to_thread(_options, ctx.user_id, ids, extra, seen)
+                pool = _turn_pool([*state["messages"], *out])
+                asked = _text(next(m for m in reversed(state["messages"]) if m.type == "human"))
+                choose = functools.partial(_options, ctx.user_id, ids, extra, _seen(state))
+                shown = await asyncio.to_thread(choose, pool, asked)
+                if not shown:  # nothing new in what the LLM found: widen the search in code
+                    c = _constraints(state)
+                    wide = {"limit": 30, "max_price": c.max_total, "max_eta_minutes": c.max_eta,
+                            "min_spice": c.min_spice, "max_spice": c.max_spice}  # fmt: skip
+                    wide = {k: v for k, v in wide.items() if v is not None}
+                    found = await _app_call(ctx, "search_restaurants", wide, session)
+                    more = [
+                        d["dish_id"]
+                        for r in (found.data.get("restaurants") or [] if found.ok else [])
+                        for d in r["matching_safe_dishes"]
+                    ]
+                    shown = await asyncio.to_thread(choose, [*pool, *more], asked)
                 result = ToolResult(bool(shown), {"options": shown, "next_step": PICK_FIRST})
                 if not shown:
                     result.data = {
-                        "error": "NO_VALID_OPTIONS",
-                        "message": "None of those dishes is open and safe for this user. "
-                        "Pick dish_ids from search results.",
+                        "error": "NO_NEW_OPTIONS",
+                        "message": "Nothing new fits: every open, safe dish within this chat's "
+                        "limits was shown already. Tell the user, and offer to relax a limit or "
+                        "show the earlier options again.",
                     }
             elif name in HIDDEN_FROM_LLM:
                 result = ToolResult(
@@ -586,8 +677,10 @@ async def tools(state: GenieState, runtime: Runtime[GenieContext]) -> Command:
         if not said_something:
             out.append(AIMessage(intro or prompts.text("options", state.get("lang", "en"))))
         cards = [{"dish_id": o["dish_id"], "restaurant_id": o["restaurant_id"]} for o in shown]
-        seen = state.get("seen") or []
-        seen = seen + [n for n in dict.fromkeys(_base(o["name"]) for o in shown) if n not in seen]
+        seen = _seen(state)
+        for o in shown:
+            entry = {"dish": _base(o["name"]), "restaurant": o["restaurant_name"]}
+            seen += [entry] if entry not in seen else []
         return Command(goto=END, update={"messages": out, "shown": cards, "seen": seen})
     return Command(goto="agent", update={"messages": out})
 

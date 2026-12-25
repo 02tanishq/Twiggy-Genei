@@ -146,3 +146,6 @@ def test_more_options_must_be_new_dishes():
         "detail": "repeated ['Kadai Paneer']",
     }
     assert fresh["checks"]["new_options"]["passed"]
+    # one dish in two sizes on the same set of cards is a repeat too
+    same_set = record({"new_options": True}, [turn(options=paneer), turn(options=[dal])])
+    assert same_set["checks"]["new_options"]["detail"] == "repeated ['Kadai Paneer']"

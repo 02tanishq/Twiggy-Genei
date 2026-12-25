@@ -29,7 +29,7 @@ from app.agent.intent import (
     vocabulary,
 )
 from app.config import settings
-from app.db.models import Order
+from app.db.models import Dish, Order, Restaurant
 from app.main import create_app
 from app.services import suggestions
 from app.tools.guardrails import _INJECTION_RE
@@ -821,8 +821,10 @@ def test_turned_down_dish_is_hidden_from_the_llm_and_the_cards(db):
     with genie(call("search_restaurants", cuisine="South Indian"), offer) as (chat, _):
         events = chat.say("dosa vosa nhi khana, kuch aur dikhao")
         (cards,) = kinds(events, "options")
-        assert [o["dish_id"] for o in cards["options"]] == [o.id for o in others]
-        assert "not dosa" in kinds(events, "constraints")[0]["labels"]
+        ids = [o["dish_id"] for o in cards["options"]]
+        assert ids[:2] == [o.id for o in others]  # the LLM's picks minus the dosa...
+        assert len(ids) == 3 and not [o for o in cards["options"] if "Dosa" in o["name"]]
+        assert "not dosa" in kinds(events, "constraints")[0]["labels"]  # ...then search results
 
 
 def test_turned_down_dish_is_added_only_once_asked_for_again(db):
@@ -848,10 +850,11 @@ def test_more_options_are_new_dishes(db):
         taken = {d.name.split(" (")[0] for d in dishes}
         dishes.append(_open_veg(db, lambda d, taken=taken: d.name.split(" (")[0] not in taken))
     a, b, c, d, e = dishes
-    first = ", ".join(x.name.split(" (")[0] for x in (a, b, c))
 
     def more(messages):
-        assert f"Options shown already in this chat: {first}" in messages[0].content
+        line = next(x for x in messages[0].content.splitlines() if "Options shown already" in x)
+        assert all(x.name.split(" (")[0] in line for x in (a, b, c))
+        assert d.name.split(" (")[0] not in line
         return call("show_options", dish_ids=[a.id, d.id, e.id])
 
     steps = (call("show_options", dish_ids=[a.id, b.id, c.id]), more,
@@ -862,6 +865,54 @@ def test_more_options_are_new_dishes(db):
         assert [o["dish_id"] for o in cards["options"]] == [d.id, e.id]  # the repeat is dropped
         (cards,) = kinds(chat.say("show me the earlier ones again"), "options")
         assert len(cards["options"]) == 3  # all shown before: the user asked to see them again
+
+
+def _sizes_of_one_dish(db):
+    """Two or more sizes or restaurants of one dish the test profile can have (open, Bengaluru)."""
+    rows = db.execute(
+        select(Dish).join(Restaurant, Restaurant.id == Dish.restaurant_id)
+        .where(Restaurant.city == "Bengaluru", Restaurant.is_open.is_(True)).order_by(Dish.id)
+    ).scalars()  # fmt: skip
+    groups: dict[str, list] = {}
+    for dish in rows:
+        if dish.veg_type == "veg" and "peanut" not in dish.allergens:
+            groups.setdefault(dish.name.split(" (")[0], []).append(dish)
+    return next(g for g in groups.values() if len(g) >= 3)
+
+
+def test_one_dish_in_three_sizes_is_one_card_and_results_fill_the_rest(db):
+    """The bug in the screenshot: Idli Sambar (Regular), (Combo), (Combo) as three 'options'."""
+    same = _sizes_of_one_dish(db)
+    name = same[0].name.split(" (")[0]
+    steps = (call("search_restaurants"), call("show_options", dish_ids=[d.id for d in same[:3]]))
+    with genie(*steps) as (chat, _):
+        (cards,) = kinds(chat.say("kuch naya aur acha khana hai, 400 tak"), "options")
+    names = [o["name"].split(" (")[0] for o in cards["options"]]
+    assert names[0] == name and len(names) == 3 and len(set(names)) == 3, names
+
+
+def test_a_dish_the_user_names_can_come_from_several_restaurants(db):
+    same = _sizes_of_one_dish(db)
+    places = list({d.restaurant_id: d for d in same}.values())[:2]  # one per restaurant
+    name = same[0].name.split(" (")[0]
+    with genie(call("show_options", dish_ids=[d.id for d in places])) as (chat, _):
+        (cards,) = kinds(chat.say(f"{name} options from different places"), "options")
+    assert [o["dish_id"] for o in cards["options"]] == [d.id for d in places]
+
+
+def test_when_nothing_new_is_left_the_app_widens_the_search(db):
+    """Turn 4 of the replay: the LLM re-sent the dishes it had already shown, and found nothing
+    new. The app searches the whole city itself (no extra LLM call) and fills the cards."""
+    a = _open_veg(db)
+    steps = (call("show_options", dish_ids=[a.id]), call("show_options", dish_ids=[a.id]))
+    with genie(*steps) as (chat, _):
+        chat.say("something spicy")
+        events = chat.say("aur dikhao kuch, koi naye restaurant se")
+        (cards,) = kinds(events, "options")
+    by_app = [c for c in kinds(events, "tool_call") if c.get("by") == "app"]
+    assert [c["name"] for c in by_app] == ["search_restaurants"]  # shown in the trace
+    names = [o["name"].split(" (")[0] for o in cards["options"]]
+    assert len(names) == 3 and len(set(names)) == 3 and a.name.split(" (")[0] not in names
 
 
 # ---------- fast path for option-card clicks, caching, timing ----------
